@@ -1,0 +1,30 @@
+[suite]
+name = "compiler-shootout"
+benchmarks_dir = "benchmarks"
+profile = "release"
+backend = "auto"
+warmup_runs = 3
+min_runs = 10
+min_time_seconds = 3.0
+verification = "verify-output"
+
+# Built-in auto-discovery detects all 15 R, OCaml, and COBOL compilers
+# (checking ../rook, ../coblang, ../olang WiP builds first, then PATH, then
+# downloading pre-built GitHub Release binaries):
+#   - R:     rook, rook-jit (../rook | SamuelMarks/rook), gnu-r, gnu-r-bytecode, fastr, pqr, renjin
+#   - OCaml: olang (../olang | SamuelMarks/olang), ocamlopt, ocamlc
+#   - COBOL: coblang (../coblang | SamuelMarks/coblang), gnucobol (cobc), gcobol, ibm-cobol (cob2), microfocus-cobol (cob)
+#
+# Uncomment and adapt [[compilers]] blocks below to benchmark your own compilers:
+#
+# [[compilers]]
+# id = "my-r-compiler"
+# name = "My New R Compiler"
+# language = "r"
+# binaries = ["./bin/my-rc"]
+# version_args = ["--version"]
+# mode = { kind = "ahead_of_time", compile_template = ["{profile_flags}", "{input}", "-o", "{output}"], run_template = ["{program_args}"] }
+#
+# [compilers.profiles.release]
+# flags = ["-O2"]
+# opt_level_token = "2"

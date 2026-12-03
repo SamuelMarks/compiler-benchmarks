@@ -1,0 +1,302 @@
+# ==============================================================================
+# Root .gitignore — compiler-benchmarks (cbench)
+# ==============================================================================
+# Note: Cargo.lock is intentionally NOT ignored so CLI binary builds (`cbench`)
+# and automated dependency safety audits remain 100% deterministic.
+
+# ------------------------------------------------------------------------------
+# 1. Rust & Cargo
+# ------------------------------------------------------------------------------
+/target
+/target/
+**/target
+**/target/
+**/*.rs.bk
+*.pdb
+.cargo-ok
+cargo-timing*.html
+cargo-timing*.json
+flamegraph*.svg
+mutants.out*/
+fuzz/corpus/
+fuzz/artifacts/
+
+# ------------------------------------------------------------------------------
+# 2. Code Coverage, Sanitizers & Profilers
+# ------------------------------------------------------------------------------
+lcov.info
+*.lcov
+cobertura.xml
+*.profraw
+*.profdata
+*.gcno
+*.gcda
+*.gcov
+coverage/
+htmlcov/
+.coverage
+.coverage.*
+.nyc_output/
+tarpaulin-report.html
+tarpaulin-report.json
+
+# Linux perf, Valgrind, Heaptrack, Callgrind & macOS Instruments
+perf.data
+perf.data.old
+callgrind.out.*
+cachegrind.out.*
+massif.out.*
+heaptrack.*
+vgcore.*
+/core
+core.[0-9]*
+*.core
+*.dmp
+*.mdmp
+*.hdmp
+*.trace/
+*.dSYM/
+
+# ------------------------------------------------------------------------------
+# 3. Benchmark Scratch Workspaces & Local Report Exports
+# ------------------------------------------------------------------------------
+.cbench/
+.cbench-tmp/
+/bench-results/
+/benchmark-results/
+hyperfine-export*.json
+
+# ------------------------------------------------------------------------------
+# 4. R Implementations (GNU R, Bytecode cmpfile, FastR, pqR, Renjin)
+# ------------------------------------------------------------------------------
+# Scope *.Rc under benchmarks/ so Windows C++ *.rc resource scripts are not
+# ignored on case-insensitive macOS/Windows filesystems.
+benchmarks/**/*.Rc
+.Rhistory
+.Rapp.history
+.RData
+.RDataTmp
+.Ruserdata
+.Rproj.user/
+*.Rcheck/
+*-Ex.R
+
+# ------------------------------------------------------------------------------
+# 5. OCaml, Dune & Opam (ocamlopt, ocamlc, ocamlrun)
+# ------------------------------------------------------------------------------
+_build/
+_opam/
+*.bc
+*.byte
+*.native
+*.cmi
+*.cmo
+*.cmx
+*.cmxa
+*.cmxs
+*.cmt
+*.cmti
+*.annot
+*.spot
+*.spit
+.merlin
+.ocamlinit.bak
+bisect*.coverage
+
+# ------------------------------------------------------------------------------
+# 6. COBOL Implementations (GnuCOBOL, GCC COBOL, IBM COBOL, Micro Focus)
+# ------------------------------------------------------------------------------
+*.int
+*.gnt
+*.idy
+*.sym
+*.lst
+
+# ------------------------------------------------------------------------------
+# 7. C, C++, LLVM, Zig, Fortran & Native Build Artifacts
+# ------------------------------------------------------------------------------
+*.o
+*.obj
+*.lo
+*.la
+*.al
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.ilk
+*.exp
+*.ipdb
+*.iobj
+*.pch
+*.gch
+*.slo
+*.mod
+!go.mod
+!**/go.mod
+*.smod
+a.out
+a.exe
+
+# CMake, Ninja, Clangd & Zig build directories
+/build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+compile_commands.json
+.cache/
+.ninja_deps
+.ninja_log
+.zig-cache/
+zig-out/
+
+# ------------------------------------------------------------------------------
+# 8. JVM, GraalVM & Polyglot Runtimes
+# ------------------------------------------------------------------------------
+*.class
+*.jar
+*.war
+*.ear
+*.nar
+hs_err_pid*.log
+replay_pid*.log
+.gradle/
+
+# ------------------------------------------------------------------------------
+# 9. Python, Node.js & Auxiliary Developer Tooling
+# ------------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+/venv/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.pytype/
+.hypothesis/
+.tox/
+.nox/
+
+node_modules/
+.npm/
+.eslintcache
+.stylelintcache
+*.tsbuildinfo
+
+# ------------------------------------------------------------------------------
+# 10. Environment Variables, Credentials & Local Overrides
+# ------------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+.envrc.local
+.direnv/
+*.pem
+*.key
+*.p12
+*.pfx
+
+# ------------------------------------------------------------------------------
+# 11. Editors, IDEs & Code Navigation Indexes
+# ------------------------------------------------------------------------------
+# JetBrains IDEs (RustRover, CLion, IntelliJ)
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# VS Code, Cursor & forks (keep shared workspace configs allowlisted)
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+*.code-workspace
+.history/
+
+# Visual Studio & Xcode
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+
+# Vim, Neovim, Emacs, Sublime, Zed, Fleet & ctags
+*.swp
+*.swo
+*.swn
+*~
+Session.vim
+Sessionx.vim
+.netrwhist
+/tags
+/TAGS
+*#
+.#*
+auto-save-list/
+tramp
+*.elc
+*.sublime-workspace
+*.sublime-project
+.zed/
+.fleet/
+
+# ------------------------------------------------------------------------------
+# 12. OS Metadata, Logs & Temporary Files
+# ------------------------------------------------------------------------------
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+.fseventsd
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+.AppleDB
+.AppleDesktop
+Network Trash Folder
+Temporary Items
+.apdisk
+
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+[Dd]esktop.ini
+$RECYCLE.BIN/
+*.lnk
+*.stackdump
+
+# Linux / Unix
+.fuse_hidden*
+.directory
+.Trash-*
+.nfs*
+
+# General logs, backups & temp scratch
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+/.tmp/
+/tmp/

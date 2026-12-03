@@ -1,0 +1,312 @@
+name: Benchmarks & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]"
+      - "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9]*"
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Optimization profile (default, debug, release, max-opt)"
+        required: false
+        default: "release"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate-tag:
+    name: Validate Release Tag Policy
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.gate.outputs.should_release }}
+      release_tag: ${{ steps.gate.outputs.release_tag }}
+      artifact_version: ${{ steps.gate.outputs.artifact_version }}
+      profile: ${{ steps.gate.outputs.profile }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check tag eligibility (v* or YYYY-MM-DD[_<number>])
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          GIT_REF_NAME: ${{ github.ref_name }}
+          GIT_SHA: ${{ github.sha }}
+          INPUT_PROFILE: ${{ inputs.profile }}
+        run: |
+          set -euo pipefail
+          PROFILE="${INPUT_PROFILE:-release}"
+          echo "profile=${PROFILE}" >> "$GITHUB_OUTPUT"
+
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            SHORT_SHA="${GIT_SHA:0:7}"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "release_tag=" >> "$GITHUB_OUTPUT"
+            echo "artifact_version=manual-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+            echo "Manual workflow_dispatch run; benchmarks will execute without creating a GitHub Release."
+            exit 0
+          fi
+
+          if cargo run --quiet -- check-tag "${GIT_REF}" --format json; then
+            CLEAN_TAG="${GIT_REF#refs/tags/}"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "release_tag=${CLEAN_TAG}" >> "$GITHUB_OUTPUT"
+            echo "artifact_version=${CLEAN_TAG}" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "release_tag=" >> "$GITHUB_OUTPUT"
+            echo "artifact_version=skipped" >> "$GITHUB_OUTPUT"
+            echo "::notice::Tag '${GIT_REF_NAME}' does not match 'v*' or 'YYYY-MM-DD[_<number>]'; skipping release."
+          fi
+
+  benchmark:
+    name: Benchmark (${{ matrix.os_slug }})
+    needs: [validate-tag]
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.validate-tag.outputs.should_release == 'true' }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_slug: linux-x86_64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive_ext: tar.gz
+          - os_slug: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive_ext: tar.gz
+          - os_slug: macos-aarch64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            archive_ext: tar.gz
+          - os_slug: windows-x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            msystem: UCRT64
+            msys_pkg_prefix: mingw-w64-ucrt-x86_64
+            msys_bin: 'C:\msys64\ucrt64\bin'
+            archive_ext: zip
+          - os_slug: windows-aarch64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            msystem: CLANGARM64
+            msys_pkg_prefix: mingw-w64-clang-aarch64
+            msys_bin: 'C:\msys64\clangarm64\bin'
+            archive_ext: zip
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install hyperfine measurement backend
+        uses: taiki-e/install-action@v2
+        with:
+          tool: hyperfine
+        continue-on-error: true
+
+      - name: Install target compilers on Linux (R, OCaml, GnuCOBOL)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends r-base-core ocaml-nox gnucobol
+
+      - name: Install target compilers on macOS (R, OCaml, GnuCOBOL)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install r ocaml gnu-cobol || true
+
+      - name: Set up MSYS2 environment on Windows (${{ matrix.msystem }})
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+
+      - name: Install target compilers in MSYS2 (${{ matrix.msystem }})
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          pacman -S --noconfirm --needed ${{ matrix.msys_pkg_prefix }}-toolchain ${{ matrix.msys_pkg_prefix }}-gnucobol || true
+          pacman -S --noconfirm --needed ${{ matrix.msys_pkg_prefix }}-R || pacman -S --noconfirm --needed ${{ matrix.msys_pkg_prefix }}-r || true
+
+      - name: Expose MSYS2 compiler & runtime DLL directory on Windows PATH
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "${{ matrix.msys_bin }}" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build optimized cbench release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package cbench binary & run benchmarks (Unix)
+        if: runner.os != 'Windows'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OS_SLUG: ${{ matrix.os_slug }}
+          TARGET: ${{ matrix.target }}
+          ARTIFACT_VERSION: ${{ needs.validate-tag.outputs.artifact_version }}
+          BENCH_PROFILE: ${{ needs.validate-tag.outputs.profile }}
+        run: |
+          set -euo pipefail
+          CBENCH="./target/${TARGET}/release/cbench"
+          mkdir -p dist
+
+          STAGE_DIR="cbench-${ARTIFACT_VERSION}-${TARGET}"
+          mkdir -p "${STAGE_DIR}/bin"
+          cp "${CBENCH}" "${STAGE_DIR}/bin/cbench"
+          cp README.md USAGE.md ARCHITECTURE.md "${STAGE_DIR}/"
+          tar -czf "dist/${STAGE_DIR}.tar.gz" "${STAGE_DIR}"
+          rm -rf "${STAGE_DIR}"
+
+          "${CBENCH}" compilers --config bench.toml --format json > "dist/compilers-${OS_SLUG}.json"
+          "${CBENCH}" compilers --config bench.toml --format markdown > "dist/compilers-${OS_SLUG}.md"
+
+          "${CBENCH}" run \
+            --config bench.toml \
+            --profile "${BENCH_PROFILE}" \
+            --backend auto \
+            --export-json "dist/benchmarks-${OS_SLUG}.json" \
+            --export-csv "dist/benchmarks-${OS_SLUG}.csv" \
+            --export-markdown "dist/benchmarks-${OS_SLUG}.md"
+
+          cat "dist/benchmarks-${OS_SLUG}.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package cbench binary & run benchmarks (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OS_SLUG: ${{ matrix.os_slug }}
+          TARGET: ${{ matrix.target }}
+          ARTIFACT_VERSION: ${{ needs.validate-tag.outputs.artifact_version }}
+          BENCH_PROFILE: ${{ needs.validate-tag.outputs.profile }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Cbench = ".\target\$env:TARGET\release\cbench.exe"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+
+          $StageDir = "cbench-$env:ARTIFACT_VERSION-$env:TARGET"
+          New-Item -ItemType Directory -Force -Path "$StageDir\bin" | Out-Null
+          Copy-Item $Cbench "$StageDir\bin\cbench.exe"
+          Copy-Item README.md, USAGE.md, ARCHITECTURE.md "$StageDir\"
+          Compress-Archive -Path "$StageDir" -DestinationPath "dist\$StageDir.zip" -Force
+          Remove-Item -Recurse -Force "$StageDir"
+
+          & $Cbench compilers --config bench.toml --format json | Set-Content -Encoding utf8 "dist\compilers-$env:OS_SLUG.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $Cbench compilers --config bench.toml --format markdown | Set-Content -Encoding utf8 "dist\compilers-$env:OS_SLUG.md"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & $Cbench run `
+            --config bench.toml `
+            --profile "$env:BENCH_PROFILE" `
+            --backend auto `
+            --export-json "dist\benchmarks-$env:OS_SLUG.json" `
+            --export-csv "dist\benchmarks-$env:OS_SLUG.csv" `
+            --export-markdown "dist\benchmarks-$env:OS_SLUG.md"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Get-Content -Encoding utf8 "dist\benchmarks-$env:OS_SLUG.md" | Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload OS+arch benchmark artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-artifacts-${{ matrix.os_slug }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Aggregate Multi-Platform Tables & Publish Release
+    needs: [validate-tag, benchmark]
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.validate-tag.outputs.should_release == 'true') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download all OS+arch benchmark artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: bench-artifacts-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Build cbench & aggregate cross-platform release tables + SHA256SUMS.txt
+        env:
+          SHOULD_RELEASE: ${{ needs.validate-tag.outputs.should_release }}
+          RELEASE_TAG: ${{ needs.validate-tag.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+
+          TAG_ARGS=()
+          if [ "${SHOULD_RELEASE}" = "true" ] && [ -n "${RELEASE_TAG}" ]; then
+            TAG_ARGS=(--tag "${RELEASE_TAG}")
+          fi
+
+          ./target/release/cbench aggregate \
+            --input-dir release-assets \
+            --assets-dir release-assets \
+            "${TAG_ARGS[@]}" \
+            --export-json release-assets/benchmarks-all-platforms.json \
+            --export-csv release-assets/benchmarks-all-platforms.csv \
+            --export-markdown release-assets/benchmarks-all-platforms.md \
+            --export-sha256 release-assets/SHA256SUMS.txt \
+            --output RELEASE_NOTES.md
+
+          cat RELEASE_NOTES.md >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Verifying generated SHA256SUMS.txt against release-assets/:"
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+
+      - name: Upload combined benchmark release bundle (workflow artifact)
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-release-bundle
+          path: |
+            release-assets/*
+            RELEASE_NOTES.md
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release with multi-platform Markdown tables & OS+arch files
+        if: ${{ needs.validate-tag.outputs.should_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.validate-tag.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TITLE="Compiler Benchmarks ${RELEASE_TAG}"
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release edit "${RELEASE_TAG}" \
+              --title "${TITLE}" \
+              --notes-file RELEASE_NOTES.md
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" release-assets/* \
+              --verify-tag \
+              --title "${TITLE}" \
+              --notes-file RELEASE_NOTES.md
+          fi

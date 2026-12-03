@@ -1,0 +1,71 @@
+[package]
+name = "compiler-benchmarks"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+description = "Cross-platform compiler benchmarking library and CLI supporting R, OCaml, COBOL, and custom compilers with Hyperfine and native statistical backends."
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://example.invalid/compiler-benchmarks"
+keywords = ["benchmark", "compiler", "hyperfine", "profiling", "cli"]
+categories = ["command-line-utilities", "development-tools::profiling"]
+
+[lib]
+name = "compiler_benchmarks"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cbench"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+cli = ["dep:clap"]
+
+[dependencies]
+clap = { version = "4.6", default-features = false, features = ["derive", "error-context", "help", "std", "usage"], optional = true }
+csv = "1.4"
+derive_more = { version = "2.1", default-features = false, features = ["display", "error", "from"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+tempfile = { version = "3.27", default-features = false, features = ["getrandom"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
+wait4 = "0.2"
+which = { version = "8.0", default-features = false, features = ["real-sys"] }
+
+[dev-dependencies]
+syn = { version = "3.0", default-features = false, features = ["full", "parsing", "visit"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+missing_debug_implementations = "deny"
+unreachable_pub = "deny"
+unused_qualifications = "deny"
+
+[lints.rustdoc]
+missing_crate_level_docs = "deny"
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+bare_urls = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+missing_docs_in_private_items = "deny"
+missing_errors_doc = "deny"
+missing_panics_doc = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unwrap_in_result = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+# Allow multiple crate versions pulled transitively by external crates in Cargo.lock
+multiple_crate_versions = "allow"

@@ -1,0 +1,105 @@
+# ==============================================================================
+# PyPI pre-commit configuration — compiler-benchmarks (cbench)
+# Documentation: https://pre-commit.com
+# ==============================================================================
+
+default_stages: [pre-commit]
+fail_fast: false
+
+repos:
+  # ----------------------------------------------------------------------------
+  # 1. Pre-commit Meta Validation
+  # ----------------------------------------------------------------------------
+  - repo: meta
+    hooks:
+      - id: check-hooks-apply
+      - id: check-useless-excludes
+
+  # ----------------------------------------------------------------------------
+  # 2. Hygiene, Formatting, Build, Lint, Test & Coverage Shield Hooks
+  # ----------------------------------------------------------------------------
+  - repo: local
+    hooks:
+      # --- Repository & Secret Hygiene ---
+      - id: check-merge-conflicts
+        name: Check for unresolved Git merge conflict markers
+        entry: '^(<<<<<<< |=======$|>>>>>>> )'
+        language: pygrep
+        types: [text]
+
+      - id: detect-private-keys
+        name: Check for accidentally committed private keys
+        entry: '-----BEGIN (RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----'
+        language: pygrep
+        types: [text]
+        exclude: '^\.pre-commit-config\.yaml$'
+
+      - id: cargo-metadata-check
+        name: Validate Cargo.toml and Cargo.lock manifest graph
+        entry: cargo metadata --format-version 1 --no-deps --locked --offline
+        language: system
+        files: '^Cargo\.(toml|lock)$'
+        pass_filenames: false
+
+      # --- Code Formatting (Auto-Fix First, Then Recheck) ---
+      - id: cargo-fmt-fix
+        name: Auto-format Rust code (cargo fmt)
+        entry: cargo fmt --all
+        language: system
+        types: [rust]
+        pass_filenames: false
+        always_run: true
+
+      - id: cargo-fmt-check
+        name: Recheck Rust code formatting (cargo fmt --check)
+        entry: cargo fmt --all -- --check
+        language: system
+        types: [rust]
+        pass_filenames: false
+        always_run: true
+
+      # --- Build ---
+      - id: cargo-build
+        name: Build library, CLI binary, and tests (all-features & no-default-features)
+        entry: sh -c 'cargo build --all-targets --all-features && cargo build --lib --tests --no-default-features'
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      # --- Strongest Linting (Clippy & Rustdoc) ---
+      - id: cargo-clippy
+        name: Lint Rust code with strictest Clippy rules (all-features & no-default-features)
+        entry: sh -c 'cargo clippy --all-targets --all-features -- -D warnings && cargo clippy --lib --tests --no-default-features -- -D warnings'
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      - id: cargo-doc-lint
+        name: Lint Rust documentation and intra-doc links (cargo doc)
+        entry: sh -c 'RUSTDOCFLAGS="-D warnings -D rustdoc::missing_crate_level_docs -D rustdoc::broken_intra_doc_links" cargo doc --no-deps --all-features'
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      # --- Test Suite ---
+      - id: cargo-test
+        name: Run unit, integration, safety/doc audit, and doc tests
+        entry: sh -c 'cargo test --all-features && cargo test --lib --tests --no-default-features'
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      # --- README.md Coverage Shields ---
+      - id: update-doc-coverage-shield
+        name: "Add/update '% doc coverage' shield in README.md"
+        entry: sh -c 'CBENCH_UPDATE_DOC_SHIELD=1 cargo test --test doc_coverage_audit'
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      - id: update-test-coverage-shield
+        name: "Add/update '% test coverage' shield in README.md"
+        entry: sh -c 'mkdir -p target && if rustup toolchain list 2>/dev/null | grep -q "^nightly"; then CARGO_TARGET_DIR=target cargo +nightly llvm-cov --branch --all-features --json --summary-only > target/llvm-cov-summary.json; else CARGO_TARGET_DIR=target cargo llvm-cov --all-features --json --summary-only > target/llvm-cov-summary.json; fi && CBENCH_UPDATE_TEST_SHIELD=target/llvm-cov-summary.json cargo test --test readme_shields_tests sync_test_coverage_shield_from_env'
+        language: system
+        pass_filenames: false
+        always_run: true

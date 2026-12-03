@@ -1,0 +1,201 @@
+# ==============================================================================
+# Root .editorconfig — compiler-benchmarks (cbench)
+# Specification: https://editorconfig.org
+# ==============================================================================
+
+root = true
+
+# ------------------------------------------------------------------------------
+# 1. Universal Defaults
+# ------------------------------------------------------------------------------
+[*]
+charset = utf-8
+end_of_line = lf
+indent_style = space
+indent_size = 4
+tab_width = 4
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+# ------------------------------------------------------------------------------
+# 2. Rust & Cargo (Matches rustfmt defaults)
+# ------------------------------------------------------------------------------
+[*.rs]
+indent_style = space
+indent_size = 4
+max_line_length = 100
+
+[{Cargo.toml,Cargo.lock,rust-toolchain,rust-toolchain.toml,rustfmt.toml,.rustfmt.toml,clippy.toml,.clippy.toml}]
+indent_style = space
+indent_size = 2
+
+# ------------------------------------------------------------------------------
+# 3. Built-in Benchmark Languages (R, OCaml, COBOL)
+# ------------------------------------------------------------------------------
+# R (Tidyverse / CRAN 2-space convention; matches cbench scaffold)
+[*.{R,r,Rmd,qmd}]
+indent_style = space
+indent_size = 2
+
+[{.Rprofile,DESCRIPTION,NAMESPACE}]
+indent_style = space
+indent_size = 2
+
+# OCaml & Dune (ocamlformat 2-space convention; matches cbench scaffold)
+[*.{ml,mli,mll,mly,opam}]
+indent_style = space
+indent_size = 2
+
+[{dune,dune-project,dune-workspace,_oasis}]
+indent_style = space
+indent_size = 2
+
+# COBOL (Free-format & fixed-format sources and copybooks; matches cbench scaffold)
+[*.{cob,cbl,cobol,cpy,pco}]
+indent_style = space
+indent_size = 4
+
+# ------------------------------------------------------------------------------
+# 4. Systems, Native, IR & Custom Compiler Languages
+# ------------------------------------------------------------------------------
+# C, C++, CUDA, Objective-C & CMake
+[*.{c,h,cc,cpp,cxx,hh,hpp,hxx,inl,ipp,cu,cuh,m,mm}]
+indent_style = space
+indent_size = 4
+
+[{CMakeLists.txt,*.cmake}]
+indent_style = space
+indent_size = 4
+
+# Assembly, LLVM IR, MLIR & WebAssembly Text
+[*.{s,S,asm,ll,mlir,wat}]
+indent_style = space
+indent_size = 2
+
+# Zig (Matches zig fmt)
+[*.{zig,zon}]
+indent_style = space
+indent_size = 4
+
+# Go (Matches gofmt: hard tabs)
+[*.go]
+indent_style = tab
+indent_size = 4
+tab_width = 4
+
+[{go.mod,go.sum}]
+indent_style = tab
+indent_size = 4
+tab_width = 4
+
+# Fortran, Ada, Pascal & Swift
+[*.{f90,f95,f03,f08,for}]
+indent_style = space
+indent_size = 2
+
+[*.{adb,ads}]
+indent_style = space
+indent_size = 3
+
+[*.pas]
+indent_style = space
+indent_size = 2
+
+[*.swift]
+indent_style = space
+indent_size = 4
+
+# ------------------------------------------------------------------------------
+# 5. JVM, .NET, Functional, Scientific & Scripting Languages
+# ------------------------------------------------------------------------------
+# Java, Kotlin, C#, Julia, MATLAB & Python (4 spaces)
+[*.{java,kt,kts,cs,jl,mat,py,pyi,pyx,pxd}]
+indent_style = space
+indent_size = 4
+
+# Scala, F#, Haskell, Lisp/Scheme/Clojure, Elixir, Ruby, Lua & Nix (2 spaces)
+[*.{scala,sbt,sc,fs,fsi,fsx,hs,lhs,cabal,scm,lisp,clj,ex,exs,rb,lua,nix}]
+indent_style = space
+indent_size = 2
+
+# JavaScript, TypeScript & Web Frontend (2 spaces)
+[*.{js,mjs,cjs,jsx,ts,mts,cts,tsx,html,htm,xhtml,css,scss,sass,less,svg}]
+indent_style = space
+indent_size = 2
+
+# Perl & PHP (4 spaces)
+[*.{pl,pm,php}]
+indent_style = space
+indent_size = 4
+
+# ------------------------------------------------------------------------------
+# 6. Build Systems Requiring Literal Tabs (Makefiles)
+# ------------------------------------------------------------------------------
+[{Makefile,GNUmakefile,BSDmakefile,makefile,*.mk,*.mak}]
+indent_style = tab
+indent_size = 4
+tab_width = 4
+
+# ------------------------------------------------------------------------------
+# 7. Shells, Containers, CI/CD & Configuration Formats
+# ------------------------------------------------------------------------------
+[*.{sh,bash,zsh,ksh,fish}]
+indent_style = space
+indent_size = 2
+
+[{Dockerfile*,Containerfile*,.dockerignore}]
+indent_style = space
+indent_size = 2
+
+[*.{toml,yml,yaml,json,jsonc,jsonl,ndjson,xml,proto,graphql,gql,tf,tfvars,sql}]
+indent_style = space
+indent_size = 2
+
+[{.gitignore,.gitattributes,.editorconfig}]
+indent_style = space
+indent_size = 2
+
+# ------------------------------------------------------------------------------
+# 8. Windows Scripts & Visual Studio Project Files (CRLF Required)
+# ------------------------------------------------------------------------------
+[*.{bat,cmd,ps1,psm1,psd1}]
+end_of_line = crlf
+indent_style = space
+indent_size = 4
+
+[*.{sln,vcxproj,vcxproj.filters,props,targets,rc,reg}]
+end_of_line = crlf
+indent_style = space
+indent_size = 2
+
+# ------------------------------------------------------------------------------
+# 9. Documentation, Tabular Data, Patches & Benchmark Fixtures
+# ------------------------------------------------------------------------------
+# Markdown (Preserve trailing double-space hard line breaks)
+[*.{md,markdown,mdown,mkd}]
+indent_style = space
+indent_size = 2
+max_line_length = off
+trim_trailing_whitespace = false
+
+# RestructuredText, AsciiDoc & LaTeX
+[*.{rst,adoc,tex,bib}]
+indent_style = space
+indent_size = 2
+
+# CSV & TSV (Preserve trailing empty tab-delimited columns)
+[*.csv]
+trim_trailing_whitespace = false
+
+[*.tsv]
+indent_style = tab
+trim_trailing_whitespace = false
+
+# Unified diffs & patches (Preserve leading single-space context lines)
+[*.{patch,diff}]
+insert_final_newline = false
+trim_trailing_whitespace = false
+
+# Benchmark expected outputs, inputs & snapshots (Never alter exact expectations)
+[{expected.txt,input.txt,*.expected,*.golden,*.snap}]
+trim_trailing_whitespace = false

@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTDOCFLAGS: "-D warnings -D missing_docs -D rustdoc::missing_crate_level_docs -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links"
+
+jobs:
+  matrix:
+    name: Build, Lint & Test (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (all features)
+        run: cargo clippy --target ${{ matrix.target }} --all-targets --all-features -- -D warnings
+
+      - name: Clippy (library only, no default features)
+        run: cargo clippy --target ${{ matrix.target }} --lib --tests --no-default-features -- -D warnings
+
+      - name: Documentation check (including private items)
+        run: cargo doc --target ${{ matrix.target }} --no-deps --document-private-items --all-features
+
+      - name: Run tests (all features)
+        run: cargo test --target ${{ matrix.target }} --all-features
+
+      - name: Run tests (no default features)
+        run: cargo test --target ${{ matrix.target }} --no-default-features
+
+      - name: Smoke-test Tier-2 GitHub Release binary probe (zero source compilation)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo run --target ${{ matrix.target }} -- compilers --format json
+
+  coverage:
+    name: 100% Function, Line, Region & Branch Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install nightly Rust with llvm-tools
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Enforce 100.00% function, line, region, and branch coverage (all features)
+        run: |
+          cargo +nightly llvm-cov --branch --all-features \
+            --fail-under-functions 100 \
+            --fail-under-lines 100 \
+            --fail-under-regions 100
+          cargo +nightly llvm-cov report --branch --json --summary-only > cov-all.json
+          python3 -c 'import json; d = json.load(open("cov-all.json"))["data"][0]["totals"]; assert d["branches"]["notcovered"] == 0 and d["branches"]["covered"] == d["branches"]["count"] and d["branches"]["percent"] == 100.0, d'
+
+      - name: Enforce 100.00% function, line, region, and branch coverage (no default features)
+        run: |
+          cargo +nightly llvm-cov --branch --no-default-features \
+            --fail-under-functions 100 \
+            --fail-under-lines 100 \
+            --fail-under-regions 100
+          cargo +nightly llvm-cov report --branch --json --summary-only > cov-lib.json
+          python3 -c 'import json; d = json.load(open("cov-lib.json"))["data"][0]["totals"]; assert d["branches"]["notcovered"] == 0 and d["branches"]["covered"] == d["branches"]["count"] and d["branches"]["percent"] == 100.0, d'
