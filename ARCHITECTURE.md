@@ -352,8 +352,10 @@ classDiagram
     class ExecutionMode {
         <<enumeration>>
         AheadOfTime
+        TranspiledAheadOfTime
         BytecodeVm
         DirectInterpret
+        FrontendOnly
     }
 
     class ProfileConfig {
@@ -412,9 +414,11 @@ stateDiagram-v2
     }
 ```
 
-1. **`ExecutionMode::AheadOfTime`:** Invokes `DiscoveredCompiler::executable` with `compile_template` to emit an OS-native executable (`<test>` on Unix, `<test>.exe` on Windows), records its `ByteSize`, and then spawns that compiled binary directly with `run_template`.
-2. **`ExecutionMode::BytecodeVm`:** Invokes `DiscoveredCompiler::executable` with `compile_template` to emit a portable module (`<test>.<artifact_extension>`, defaulting to `.bc`), records its `ByteSize` (enabling fair compile-time and code-size comparisons against AOT compilers), and then spawns `DiscoveredCompiler::runtime_executable` (`ocamlrun`, `Rscript`, etc.) with `runtime_template`.
-3. **`ExecutionMode::DirectInterpret`:** Bypasses compilation and artifact sizing (`compile_stats = None`, `artifact_size_bytes = None`), invoking `DiscoveredCompiler::executable` directly against `{input}` using `run_template`.
+1. **`ExecutionMode::AheadOfTime`:** Invokes `DiscoveredCompiler::executable` with `compile_template` (or `object_compile_template` on `TestKind::ObjectCompileOnly`) to emit an OS-native executable or `.o` object, records its `ByteSize`, and spawns the executable directly with `run_template`.
+2. **`ExecutionMode::TranspiledAheadOfTime`:** Models two-stage source-to-source transpilers (`cpfe --backend=c` emitting `.int.c` and `cpfe-cp` emitting `.int.cpp`) without shell invocation, measuring Stage 1 (`stage1_compile_stats`), intermediate source `ByteSize`, and Stage 2 (`downstream_executable` `stage2_compile_stats`) separately and combining total `compile_stats` via quadrature (`max(RSS_1, RSS_2)`).
+3. **`ExecutionMode::BytecodeVm`:** Invokes `DiscoveredCompiler::executable` with `compile_template` to emit a portable module (`<test>.<artifact_extension>`, defaulting to `.bc`), records its `ByteSize`, and spawns `DiscoveredCompiler::runtime_executable` (`ocamlrun`, `Rscript`, etc.) with `runtime_template`.
+4. **`ExecutionMode::DirectInterpret`:** Bypasses compilation and artifact sizing (`compile_stats = None`, `artifact_size_bytes = None`), invoking `DiscoveredCompiler::executable` directly against `{input}` using `run_template`.
+5. **`ExecutionMode::FrontendOnly`:** Executes pure syntax, semantic, and IL verification (`-fsyntax-only` / `--fe_only`) via `check_template` on `TestKind::ObjectCompileOnly` and `TestKind::FrontendSyntaxOnly` tests without emitting machine code or skewing AOT compile speedup baselines.
 
 ### 5.3 Shell-Free Argument Template Expansion
 
@@ -781,7 +785,7 @@ All errors across library, backends, config discovery, scaffolding, and CLI argu
 | **External I/O & Serialization** | `Io`, `Json`, `TomlDeserialize`, `TomlSerialize`, `Csv`, `Utf8`, `Which` | Yes (`#[derive(derive_more::From)]`) |
 | **Strong-Type & Config Invariants** | `InvalidIdentifier`, `InvalidMetricValue`, `ConfigValidation`, `CliArgument` | Explicit (`#[from(ignore)]`) |
 | **Discovery & Resolution** | `SuiteDiscovery`, `CompilerNotFound`, `NoCompilersMatched`, `NoTestsMatched`, `ScaffoldTargetExists`, `SiblingRepoInvalid`, `GithubApi`, `NoTaggedReleaseFound`, `ReleaseAssetNotFound`, `ReleaseDownloadFailed`, `ChecksumMismatch`, `ArchiveExtraction`, `ToolchainCache`, `SourceCompilationForbidden` | Explicit (`#[from(ignore)]`) |
-| **Template & Subprocess Failures** | `TemplateInterpolation`, `CompilationFailed`, `ExecutionFailed`, `OutputMismatch`, `Hyperfine`, `EmptyMeasurements` | Explicit (`#[from(ignore)]`) |
+| **Template & Subprocess Failures** | `TemplateInterpolation`, `CompilationFailed`, `TranspilationStageFailed`, `DownstreamCompilerNotFound`, `ExecutionFailed`, `OutputMismatch`, `Hyperfine`, `EmptyMeasurements` | Explicit (`#[from(ignore)]`) |
 
 Why a single flat enum with `derive_more` instead of `anyhow` or per-module nested error enums?
 - **Exhaustive Pattern Matching:** Library consumers can match programmatically on structured fields (such as `Error::OutputMismatch { compiler_id, test_name, expected, actual }` or `Error::CompilationFailed { exit_code, stderr, .. }`) without downcasting `dyn Error`.
@@ -810,3 +814,4 @@ Achieving 100.00% LLVM branch coverage in Rust requires deliberate architectural
 2. **Non-Generic Core Dispatch Functions:** Public ergonomic generic entry points like `cli::entry_with_deps<I, T>` immediately collect into concrete slices and delegate to non-generic core functions (`entry_os_slice`), preventing monomorphization-induced duplicate branch counters across test instantiations.
 3. **Poison-Free Synchronization in Fakes:** Test doubles (`InMemoryFileSystem`, `MockProcessRunner`) recover cleanly from mutex guards via `unwrap_or_else(PoisonError::into_inner)` rather than `.unwrap()`, introducing zero untestable panic branches.
 4. **End-to-End Binary Execution:** [`tests/cli_and_harness.rs`](./tests/cli_and_harness.rs) invokes `CARGO_BIN_EXE_cbench` directly as an OS subprocess on both exit-`0` and exit-`1` paths so even `src/main.rs` achieves 100% function, line, region, and branch coverage.
+5. **Shell-Free Two-Stage & Factorial C/C++ Modeling:** `ExecutionMode::TranspiledAheadOfTime` measures Stage 1 (`.int.c`/`.int.cpp` emission) and Stage 2 (downstream `clang`/`gcc` compilation) as discrete `CommandSpec` invocations combined via `PhaseStats::combine_sequential` (`mean = μ₁ + μ₂`, `stddev = hypot(σ₁, σ₂)`, `peak_rss = max(rss₁, rss₂)`), preserving zero-shell execution across `hyperfine -N` and `NativeBackend` while computing orthogonal `relative_*_within_frontend` and `relative_*_within_optimizer` speedups.

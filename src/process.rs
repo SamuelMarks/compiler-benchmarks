@@ -525,8 +525,10 @@ impl ProcessRunner for MockProcessRunner {
 pub struct MockSystemProbe {
     /// Map from binary name string to resolved executable path.
     binaries: BTreeMap<String, PathBuf>,
-    /// Map from executable path to version probe result (`Ok(banner)` or `Err(msg)`).
+    /// Map from executable path to default version probe result (`Ok(banner)` or `Err(msg)`).
     versions: BTreeMap<PathBuf, core::result::Result<String, String>>,
+    /// Optional overrides keyed by `(executable_path, exact_probe_args)` (e.g., `--dump_configuration`).
+    arg_versions: BTreeMap<(PathBuf, Vec<CommandArg>), core::result::Result<String, String>>,
 }
 
 impl MockSystemProbe {
@@ -577,6 +579,24 @@ impl MockSystemProbe {
         self.versions
             .insert(resolved_path, Err(error_message.into()));
     }
+
+    /// Registers an argument-specific probe output (such as `--dump_configuration` or `-E -x c++ - -v`)
+    /// for `resolved_path`.
+    ///
+    /// # Arguments
+    ///
+    /// * `resolved_path` - Executable path queried via `probe_version`.
+    /// * `probe_args` - Exact argument vector matching this override.
+    /// * `outcome` - `Ok(output)` or `Err(error_message)` returned when `probe_args` match.
+    pub fn register_probe_with_args(
+        &mut self,
+        resolved_path: PathBuf,
+        probe_args: Vec<CommandArg>,
+        outcome: core::result::Result<String, String>,
+    ) {
+        self.arg_versions
+            .insert((resolved_path, probe_args), outcome);
+    }
 }
 
 impl SystemProbe for MockSystemProbe {
@@ -621,7 +641,13 @@ impl SystemProbe for MockSystemProbe {
     ///
     /// Returns [`Error::Io`] if `executable` was registered as broken or is unregistered.
     fn probe_version(&self, executable: &Path, version_args: &[CommandArg]) -> Result<String> {
-        let _ = version_args;
+        let specific_key = (executable.to_path_buf(), version_args.to_vec());
+        if let Some(specific) = self.arg_versions.get(&specific_key) {
+            return match specific {
+                Ok(text) => Ok(text.clone()),
+                Err(msg) => Err(Error::Io(std::io::Error::other(msg.clone()))),
+            };
+        }
         match self.versions.get(executable) {
             Some(Ok(banner)) => Ok(banner.clone()),
             Some(Err(msg)) => Err(Error::Io(std::io::Error::other(msg.clone()))),

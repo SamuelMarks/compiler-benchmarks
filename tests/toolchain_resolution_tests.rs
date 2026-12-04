@@ -33,16 +33,17 @@ use compiler_benchmarks::toolchain::sibling::{
     SiblingProbeOutcome, inspect_single_sibling_repo, probe_sibling_wip,
 };
 use compiler_benchmarks::toolchain::{
-    CompanionLayout, CompilerSourceOrigin, DiscoveryConfig, MaintainedSourceSpec, ResolverContext,
-    resolve_companion_artifacts, resolve_maintained_toolchain, with_process_backed_resolver,
+    CompanionCheckContext, CompanionLayout, CompilerSourceOrigin, DiscoveryConfig,
+    MaintainedSourceSpec, ResolverContext, resolve_companion_artifacts,
+    resolve_maintained_toolchain, with_process_backed_resolver,
 };
 use compiler_benchmarks::types::{
     ArchiveFormat, BackendSelection, BinaryName, CacheRefreshPolicy, ChecksumPolicy, CommandArg,
     CompilerDisplayName, CompilerId, CompilerOriginKind, DownloadUrl, DurationSeconds,
     ExitStatusCode, GitWorktreeState, GithubRepoSlug, LanguageId, NetworkPolicy,
-    OptimizationProfile, ReleaseAssetName, ReleaseTag, ReportFormat, ResolutionPolicy, RunCount,
-    RunScope, SiblingDirName, SuiteName, TargetBuildProfilePreference, TestName,
-    VerificationPolicy, WarmupCount,
+    OptimizationProfile, ReleaseAssetName, ReleaseAssetPrefix, ReleaseTag, ReportFormat,
+    ResolutionPolicy, RunCount, RunScope, SiblingBuildSystem, SiblingDirName, SuiteName,
+    TargetBuildProfilePreference, TestName, VerificationPolicy, WarmupCount,
 };
 use compiler_benchmarks::{Error, Result};
 
@@ -581,7 +582,6 @@ fn process_archive_extractor_real_tar_roundtrip() -> Result<()> {
 #[test]
 fn tier1_sibling_wip_cargo_and_git_provenance() -> Result<()> {
     let mac = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
-    let custom_os = PlatformInfo::new(OsKind::Other("freebsd".to_string()), ArchKind::X86_64);
     let rook_id = CompilerId::try_new("rook")?;
     let rook_bins = [BinaryName::try_new("rook")?];
     let rook_src = maintained_spec(
@@ -590,6 +590,14 @@ fn tier1_sibling_wip_cargo_and_git_provenance() -> Result<()> {
         CompanionLayout::StandaloneBinary,
     )?;
     let fs = InMemoryFileSystem::new();
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
+    let cctx_mac = CompanionCheckContext {
+        fs: &fs,
+        probe: &probe,
+        env: &env,
+        platform: &mac,
+    };
 
     check(
         matches!(
@@ -599,29 +607,24 @@ fn tier1_sibling_wip_cargo_and_git_provenance() -> Result<()> {
                 &rook_src,
                 &[],
                 TargetBuildProfilePreference::ReleasePreferred,
-                &fs,
-                &mac,
+                cctx_mac,
             ),
             SiblingProbeOutcome::Missed { .. }
-        ),
-        "empty sibling_roots misses",
-    )?;
-
-    fs.write_bytes(Path::new("/r2/rook/Cargo.toml"), b"=invalid_toml")?;
-    check(
-        matches!(
-            probe_sibling_wip(
-                &rook_id,
-                &rook_bins,
-                &rook_src,
-                &[PathBuf::from("/r1"), PathBuf::from("/r2")],
-                TargetBuildProfilePreference::ReleasePreferred,
-                &fs,
-                &mac,
-            ),
+        ) && matches!(
+            {
+                fs.write_bytes(Path::new("/r2/rook/Cargo.toml"), b"=invalid_toml")?;
+                probe_sibling_wip(
+                    &rook_id,
+                    &rook_bins,
+                    &rook_src,
+                    &[PathBuf::from("/r1"), PathBuf::from("/r2")],
+                    TargetBuildProfilePreference::ReleasePreferred,
+                    cctx_mac,
+                )
+            },
             SiblingProbeOutcome::Missed { .. }
         ),
-        "missing/malformed Cargo.toml misses",
+        "empty sibling_roots and malformed Cargo.toml miss",
     )?;
 
     let fail_read_fs = InMemoryFileSystem::new();
@@ -636,32 +639,45 @@ fn tier1_sibling_wip_cargo_and_git_provenance() -> Result<()> {
             &rook_bins,
             &rook_src,
             Path::new("/r/rook"),
+            "rook",
             TargetBuildProfilePreference::ReleasePreferred,
-            &fail_read_fs,
-            &mac,
+            CompanionCheckContext {
+                fs: &fail_read_fs,
+                ..cctx_mac
+            },
         )
         .is_err(),
         "unreadable Cargo.toml error",
     )?;
+    Ok(())
+}
+
+/// Tests `Cargo.toml` missing `[package]`/`[workspace]` and directory-named binary rejection.
+#[test]
+fn tier1_sibling_wip_cargo_missing_pkg_and_dir_binary() -> Result<()> {
+    let mac = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
+    let custom_os = PlatformInfo::new(OsKind::Other("freebsd".to_string()), ArchKind::X86_64);
+    let rook_id = CompilerId::try_new("rook")?;
+    let rook_bins = [BinaryName::try_new("rook")?];
+    let rook_src = maintained_spec(
+        "rook",
+        "SamuelMarks/rook",
+        CompanionLayout::StandaloneBinary,
+    )?;
+    let fs = InMemoryFileSystem::new();
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
+    let cctx_mac = CompanionCheckContext {
+        fs: &fs,
+        probe: &probe,
+        env: &env,
+        platform: &mac,
+    };
 
     fs.write_bytes(
         Path::new("/r_nopkg/rook/Cargo.toml"),
         b"[profile.release]\nopt-level = 3\n",
     )?;
-    check(
-        inspect_single_sibling_repo(
-            &rook_id,
-            &rook_bins,
-            &rook_src,
-            Path::new("/r_nopkg/rook"),
-            TargetBuildProfilePreference::ReleasePreferred,
-            &fs,
-            &mac,
-        )
-        .is_err(),
-        "Cargo.toml without [package] or [workspace] rejected",
-    )?;
-
     fs.write_bytes(
         Path::new("/r3/rook/Cargo.toml"),
         b"[workspace]\nmembers = []\n",
@@ -672,13 +688,26 @@ fn tier1_sibling_wip_cargo_and_git_provenance() -> Result<()> {
             &rook_id,
             &rook_bins,
             &rook_src,
-            Path::new("/r3/rook"),
+            Path::new("/r_nopkg/rook"),
+            "rook",
             TargetBuildProfilePreference::ReleasePreferred,
-            &fs,
-            &custom_os,
+            cctx_mac,
         )
-        .is_err(),
-        "dir named like binary skipped",
+        .is_err()
+            && inspect_single_sibling_repo(
+                &rook_id,
+                &rook_bins,
+                &rook_src,
+                Path::new("/r3/rook"),
+                "rook",
+                TargetBuildProfilePreference::ReleasePreferred,
+                CompanionCheckContext {
+                    platform: &custom_os,
+                    ..cctx_mac
+                },
+            )
+            .is_err(),
+        "Cargo.toml without [package]/[workspace] and directory-named binary rejected",
     )?;
     Ok(())
 }
@@ -696,6 +725,8 @@ fn tier1_sibling_wip_loose_ref_and_profile_order() -> Result<()> {
         CompanionLayout::StandaloneBinary,
     )?;
     let fs = InMemoryFileSystem::new();
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
     fs.write_bytes(
         Path::new("/r3/rook/Cargo.toml"),
         b"[workspace]\nmembers = []\n",
@@ -707,9 +738,14 @@ fn tier1_sibling_wip_loose_ref_and_profile_order() -> Result<()> {
         &rook_bins,
         &rook_src,
         Path::new("/r3/rook"),
+        "rook",
         TargetBuildProfilePreference::DebugPreferred,
-        &fs,
-        &custom_os,
+        CompanionCheckContext {
+            fs: &fs,
+            probe: &probe,
+            env: &env,
+            platform: &custom_os,
+        },
     )?;
     check(
         hit_no_git
@@ -740,8 +776,12 @@ fn tier1_sibling_wip_loose_ref_and_profile_order() -> Result<()> {
         &rook_src,
         &[PathBuf::from("/r1"), PathBuf::from("/r4")],
         TargetBuildProfilePreference::ReleasePreferred,
-        &fs,
-        &mac,
+        CompanionCheckContext {
+            fs: &fs,
+            probe: &probe,
+            env: &env,
+            platform: &mac,
+        },
     ) else {
         return Err(Error::ConfigValidation {
             message: "expected Found(hit_loose)".to_string(),
@@ -776,6 +816,14 @@ fn tier1_sibling_git_tags_and_edge_cases() -> Result<()> {
         CompanionLayout::StandaloneBinary,
     )?;
     let fs = InMemoryFileSystem::new();
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
+    let cctx = CompanionCheckContext {
+        fs: &fs,
+        probe: &probe,
+        env: &env,
+        platform: &mac,
+    };
 
     fs.write_bytes(
         Path::new("/r5/rook/Cargo.toml"),
@@ -796,9 +844,9 @@ fn tier1_sibling_git_tags_and_edge_cases() -> Result<()> {
         &rook_bins,
         &rook_src,
         Path::new("/r5/rook"),
+        "rook",
         TargetBuildProfilePreference::ReleasePreferred,
-        &fs,
-        &mac,
+        cctx,
     )?;
     check(
         hit_tagged
@@ -827,9 +875,9 @@ fn tier1_sibling_git_tags_and_edge_cases() -> Result<()> {
             &rook_bins,
             &rook_src,
             Path::new("/r6/rook"),
+            "rook",
             TargetBuildProfilePreference::ReleasePreferred,
-            &fs,
-            &mac,
+            cctx,
         )?
         .provenance_version
         .as_str()
@@ -847,9 +895,9 @@ fn tier1_sibling_git_tags_and_edge_cases() -> Result<()> {
             &rook_bins,
             &rook_src,
             Path::new("/r6/rook"),
+            "rook",
             TargetBuildProfilePreference::ReleasePreferred,
-            &fs,
-            &mac,
+            cctx,
         )?
         .provenance_version
         .as_str()
@@ -871,6 +919,14 @@ fn tier1_sibling_git_unusual_worktree_fallbacks() -> Result<()> {
         CompanionLayout::StandaloneBinary,
     )?;
     let fs = InMemoryFileSystem::new();
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
+    let cctx = CompanionCheckContext {
+        fs: &fs,
+        probe: &probe,
+        env: &env,
+        platform: &mac,
+    };
 
     for (idx, (git_txt, head_opt)) in [
         ("not_gitdir_file", None),
@@ -896,9 +952,9 @@ fn tier1_sibling_git_unusual_worktree_fallbacks() -> Result<()> {
                 &rook_bins,
                 &rook_src,
                 &dir,
+                "rook",
                 TargetBuildProfilePreference::ReleasePreferred,
-                &fs,
-                &mac,
+                cctx,
             )?
             .provenance_version
             .as_str()
@@ -915,6 +971,20 @@ fn tier1_sibling_coblang_and_olang_companion_layouts() -> Result<()> {
     let mac = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
     let win = PlatformInfo::new(OsKind::Windows, ArchKind::X86_64);
     let fs = InMemoryFileSystem::new();
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
+    let cctx_mac = CompanionCheckContext {
+        fs: &fs,
+        probe: &probe,
+        env: &env,
+        platform: &mac,
+    };
+    let cctx_win = CompanionCheckContext {
+        fs: &fs,
+        probe: &probe,
+        env: &env,
+        platform: &win,
+    };
 
     let cob_id = CompilerId::try_new("coblang")?;
     let cob_bins = [BinaryName::try_new("coblang")?];
@@ -934,9 +1004,9 @@ fn tier1_sibling_coblang_and_olang_companion_layouts() -> Result<()> {
             &cob_bins,
             &cob_src,
             Path::new("/sib/coblang"),
+            "coblang",
             TargetBuildProfilePreference::ReleasePreferred,
-            &fs,
-            &mac,
+            cctx_mac,
         )
         .is_err(),
         "coblang missing runtime errs",
@@ -947,13 +1017,28 @@ fn tier1_sibling_coblang_and_olang_companion_layouts() -> Result<()> {
         CompanionLayout::CoblangRuntimeLib,
         Path::new("/"),
         Path::new("/sib/coblang"),
-        &fs,
-        &win,
+        cctx_win,
     ))?;
     check(
         cob_args.len() == 2 && cob_env.len() == 2,
         "coblang win companion",
     )?;
+    Ok(())
+}
+
+/// Tests `OlangToolchainTree` companion `libolang_rt.a` and `stdlib` checks.
+#[test]
+fn tier1_sibling_olang_companion_layout() -> Result<()> {
+    let mac = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
+    let fs = InMemoryFileSystem::new();
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
+    let cctx_mac = CompanionCheckContext {
+        fs: &fs,
+        probe: &probe,
+        env: &env,
+        platform: &mac,
+    };
 
     let ol_id = CompilerId::try_new("olang")?;
     let ol_bins = [BinaryName::try_new("olang")?];
@@ -973,8 +1058,7 @@ fn tier1_sibling_coblang_and_olang_companion_layouts() -> Result<()> {
             CompanionLayout::OlangToolchainTree,
             Path::new("/"),
             Path::new("/sib/olang"),
-            &fs,
-            &mac,
+            cctx_mac,
         )
         .is_err(),
         "olang missing rt errs",
@@ -986,9 +1070,9 @@ fn tier1_sibling_coblang_and_olang_companion_layouts() -> Result<()> {
             &ol_bins,
             &ol_src,
             Path::new("/sib/olang"),
+            "olang",
             TargetBuildProfilePreference::ReleasePreferred,
-            &fs,
-            &mac,
+            cctx_mac,
         )
         .is_err(),
         "olang missing stdlib errs",
@@ -1000,9 +1084,9 @@ fn tier1_sibling_coblang_and_olang_companion_layouts() -> Result<()> {
             &ol_bins,
             &ol_src,
             Path::new("/sib/olang"),
+            "olang",
             TargetBuildProfilePreference::ReleasePreferred,
-            &fs,
-            &mac,
+            cctx_mac,
         )
         .is_ok(),
         "olang companion ok",
@@ -1024,6 +1108,8 @@ fn tier2_github_release_http_errors_and_offline_mode() -> Result<()> {
     )?;
     let api_url = rook_src.github_repo.latest_release_api_url();
     let fs = InMemoryFileSystem::new();
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
     let mut http = MockReleaseHttpClient::new(&fs);
     let extractor = MockArchiveExtractor::new(&fs).with_file("bin/rook", b"bin");
 
@@ -1038,6 +1124,8 @@ fn tier2_github_release_http_errors_and_offline_mode() -> Result<()> {
                 cache_refresh: CacheRefreshPolicy::UseCached,
                 checksum_policy: ChecksumPolicy::VerifyWhenPublished,
                 fs: &fs,
+                probe: &probe,
+                env: &env,
                 http: &http,
                 extractor: &extractor,
                 platform: &custom_os,
@@ -1058,6 +1146,8 @@ fn tier2_github_release_http_errors_and_offline_mode() -> Result<()> {
                 cache_refresh: CacheRefreshPolicy::UseCached,
                 checksum_policy: ChecksumPolicy::VerifyWhenPublished,
                 fs: &fs,
+                probe: &probe,
+                env: &env,
                 http: &http,
                 extractor: &extractor,
                 platform: &mac,
@@ -1079,6 +1169,8 @@ fn tier2_github_release_http_errors_and_offline_mode() -> Result<()> {
                 cache_refresh: CacheRefreshPolicy::UseCached,
                 checksum_policy: ChecksumPolicy::VerifyWhenPublished,
                 fs: &fs,
+                probe: &probe,
+                env: &env,
                 http: &http,
                 extractor: &extractor,
                 platform: &mac,
@@ -1103,6 +1195,8 @@ fn tier2_github_release_502_json_and_missing_asset_errors() -> Result<()> {
     )?;
     let api_url = rook_src.github_repo.latest_release_api_url();
     let fs = InMemoryFileSystem::new();
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
     let mut http = MockReleaseHttpClient::new(&fs);
     let extractor = MockArchiveExtractor::new(&fs).with_file("bin/rook", b"bin");
 
@@ -1118,6 +1212,8 @@ fn tier2_github_release_502_json_and_missing_asset_errors() -> Result<()> {
                 cache_refresh: CacheRefreshPolicy::UseCached,
                 checksum_policy: ChecksumPolicy::VerifyWhenPublished,
                 fs: &fs,
+                probe: &probe,
+                env: &env,
                 http: &http,
                 extractor: &extractor,
                 platform: &mac,
@@ -1139,6 +1235,8 @@ fn tier2_github_release_502_json_and_missing_asset_errors() -> Result<()> {
                 cache_refresh: CacheRefreshPolicy::UseCached,
                 checksum_policy: ChecksumPolicy::VerifyWhenPublished,
                 fs: &fs,
+                probe: &probe,
+                env: &env,
                 http: &http,
                 extractor: &extractor,
                 platform: &mac,
@@ -1163,6 +1261,8 @@ fn tier2_github_release_502_json_and_missing_asset_errors() -> Result<()> {
                 cache_refresh: CacheRefreshPolicy::UseCached,
                 checksum_policy: ChecksumPolicy::VerifyWhenPublished,
                 fs: &fs,
+                probe: &probe,
+                env: &env,
                 http: &http,
                 extractor: &extractor,
                 platform: &mac,
@@ -1187,6 +1287,8 @@ fn tier2_github_release_checksum_policies_and_cache_hits() -> Result<()> {
     )?;
     let api_url = rook_src.github_repo.latest_release_api_url();
     let fs = InMemoryFileSystem::new();
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
     let mut http = MockReleaseHttpClient::new(&fs);
     let extractor = MockArchiveExtractor::new(&fs)
         .with_file("rook-v0.2.0-aarch64-apple-darwin/bin/rook", b"bin");
@@ -1216,6 +1318,8 @@ fn tier2_github_release_checksum_policies_and_cache_hits() -> Result<()> {
             cache_refresh: CacheRefreshPolicy::UseCached,
             checksum_policy: cs,
             fs: &fs,
+            probe: &probe,
+            env: &env,
             http: &http,
             extractor: &extractor,
             platform: &mac,
@@ -1248,6 +1352,8 @@ fn tier2_github_release_checksum_policies_and_cache_hits() -> Result<()> {
             cache_refresh: CacheRefreshPolicy::UseCached,
             checksum_policy: cs,
             fs: &fs,
+            probe: &probe,
+            env: &env,
             http: &http,
             extractor: &extractor,
             platform: &mac,
@@ -1270,6 +1376,8 @@ fn tier2_github_release_sidecar_and_cache_reuse() -> Result<()> {
     )?;
     let api_url = rook_src.github_repo.latest_release_api_url();
     let fs = InMemoryFileSystem::new();
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
     let mut http = MockReleaseHttpClient::new(&fs);
     let extractor = MockArchiveExtractor::new(&fs)
         .with_file("rook-v0.2.0-aarch64-apple-darwin/bin/rook", b"bin");
@@ -1303,6 +1411,8 @@ fn tier2_github_release_sidecar_and_cache_reuse() -> Result<()> {
                 cache_refresh: CacheRefreshPolicy::UseCached,
                 checksum_policy: ChecksumPolicy::RequireSha256,
                 fs: &fs,
+                probe: &probe,
+                env: &env,
                 http: &http,
                 extractor: &extractor,
                 platform: &mac,
@@ -1322,6 +1432,8 @@ fn tier2_github_release_sidecar_and_cache_reuse() -> Result<()> {
         cache_refresh: CacheRefreshPolicy::UseCached,
         checksum_policy: ChecksumPolicy::RequireSha256,
         fs: &fs,
+        probe: &probe,
+        env: &env,
         http: &http,
         extractor: &extractor,
         platform: &mac,
@@ -1376,6 +1488,8 @@ fn tier2_github_cache_receipt_validation_and_archive_layouts() -> Result<()> {
     );
 
     let ext_direct = MockArchiveExtractor::new(&fs).with_file("bin/rook", b"bin");
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
     let req = GithubReleaseRequest {
         compiler_id: &rook_id,
         binaries: &rook_bins,
@@ -1385,6 +1499,8 @@ fn tier2_github_cache_receipt_validation_and_archive_layouts() -> Result<()> {
         cache_refresh: CacheRefreshPolicy::UseCached,
         checksum_policy: ChecksumPolicy::SkipChecksum,
         fs: &fs,
+        probe: &probe,
+        env: &env,
         http: &http,
         extractor: &ext_direct,
         platform: &mac,
@@ -1462,6 +1578,8 @@ fn tier2_github_archive_layouts_and_companion_checks() -> Result<()> {
         b"tar".to_vec(),
     );
     let ext_direct = MockArchiveExtractor::new(&fs).with_file("bin/rook", b"bin");
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
     let req = GithubReleaseRequest {
         compiler_id: &rook_id,
         binaries: &rook_bins,
@@ -1471,6 +1589,8 @@ fn tier2_github_archive_layouts_and_companion_checks() -> Result<()> {
         cache_refresh: CacheRefreshPolicy::UseCached,
         checksum_policy: ChecksumPolicy::SkipChecksum,
         fs: &fs,
+        probe: &probe,
+        env: &env,
         http: &http,
         extractor: &ext_direct,
         platform: &mac,
@@ -1548,6 +1668,8 @@ fn tier2_github_companion_runtime_validation() -> Result<()> {
         &serde_json::to_vec(&cob_stale)?,
     )?;
     let cob_no_rt_ext = MockArchiveExtractor::new(&fs).with_file("bin/coblang", b"bin");
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
     check(
         matches!(
             resolve_github_latest_release(&GithubReleaseRequest {
@@ -1559,6 +1681,8 @@ fn tier2_github_companion_runtime_validation() -> Result<()> {
                 cache_refresh: CacheRefreshPolicy::UseCached,
                 checksum_policy: ChecksumPolicy::SkipChecksum,
                 fs: &fs,
+                probe: &probe,
+                env: &env,
                 http: &http,
                 extractor: &cob_no_rt_ext,
                 platform: &mac,
@@ -1856,7 +1980,7 @@ fn full_15_compiler_comparative_benchmark_and_provenance_reports() -> Result<()>
             &probe,
             &mac,
             |pctx| catalog.probe_all_with_resolver(pctx).len(),
-        ) == 15,
+        ) == 35,
         "with_process_backed_resolver",
     )?;
     Ok(())
@@ -1964,6 +2088,14 @@ fn tier1_sibling_git_packed_refs_and_tag_edge_branches() -> Result<()> {
         CompanionLayout::StandaloneBinary,
     )?;
     let fs = InMemoryFileSystem::new();
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
+    let cctx = CompanionCheckContext {
+        fs: &fs,
+        probe: &probe,
+        env: &env,
+        platform: &mac,
+    };
 
     // Relative `./rook` triggers `Component::CurDir` in `normalize_lexical_path`.
     fs.write_bytes(
@@ -1982,9 +2114,9 @@ fn tier1_sibling_git_packed_refs_and_tag_edge_branches() -> Result<()> {
         &rook_bins,
         &rook_src,
         Path::new("./rook"),
+        "rook",
         TargetBuildProfilePreference::ReleasePreferred,
-        &fs,
-        &mac,
+        cctx,
     )?;
     check(
         unborn_packed
@@ -2025,9 +2157,9 @@ fn tier1_sibling_git_packed_refs_and_tag_edge_branches() -> Result<()> {
         &rook_bins,
         &rook_src,
         Path::new("./rook"),
+        "rook",
         TargetBuildProfilePreference::ReleasePreferred,
-        &fs,
-        &mac,
+        cctx,
     )?;
     check(
         untagged_after_edges
@@ -2099,6 +2231,8 @@ fn tier2_github_prerelease_and_stale_cache_fields() -> Result<()> {
     )?;
 
     let fs = InMemoryFileSystem::new();
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
     let mut http = MockReleaseHttpClient::new(&fs);
     let tar_url = DownloadUrl::try_new(
         "https://github.com/SamuelMarks/rook/releases/download/v0.3.0-rc.1/rook-v0.3.0-rc.1-aarch64-apple-darwin.tar.gz",
@@ -2150,6 +2284,8 @@ fn tier2_github_prerelease_and_stale_cache_fields() -> Result<()> {
             cache_refresh: CacheRefreshPolicy::UseCached,
             checksum_policy: ChecksumPolicy::RequireSha256,
             fs: &fs,
+            probe: &probe,
+            env: &env,
             http: &http,
             extractor: &ext,
             platform: &mac,
@@ -2188,6 +2324,8 @@ fn tier2_github_filesystem_fault_injection_steps() -> Result<()> {
         CompanionLayout::StandaloneBinary,
     )?;
 
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
     for step in 0_usize..=8 {
         let step_fs = InMemoryFileSystem::new();
         let mut step_http = MockReleaseHttpClient::new(&step_fs);
@@ -2212,6 +2350,8 @@ fn tier2_github_filesystem_fault_injection_steps() -> Result<()> {
             cache_refresh: CacheRefreshPolicy::ForceRefresh,
             checksum_policy: ChecksumPolicy::SkipChecksum,
             fs: &step_fs,
+            probe: &probe,
+            env: &env,
             http: &step_http,
             extractor: &step_ext,
             platform: &mac,
@@ -2257,6 +2397,8 @@ fn tier2_github_filesystem_fault_injection_steps() -> Result<()> {
                 cache_refresh: CacheRefreshPolicy::ForceRefresh,
                 checksum_policy: ChecksumPolicy::SkipChecksum,
                 fs: &rfs,
+                probe: &probe,
+                env: &env,
                 http: &rhttp,
                 extractor: &rext,
                 platform: &mac,
@@ -2290,6 +2432,8 @@ fn tier2_github_corrupt_offline_and_tag_receipts() -> Result<()> {
         Path::new("/cache/toolchains/SamuelMarks-rook/latest-aarch64-apple-darwin.json");
     fs.write_bytes(latest_ptr, b"{corrupt")?;
     let ext_ok = MockArchiveExtractor::new(&fs).with_file("bin/rook", b"exe");
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
     let req_offline = GithubReleaseRequest {
         compiler_id: &rook_id,
         binaries: &rook_bins,
@@ -2299,6 +2443,8 @@ fn tier2_github_corrupt_offline_and_tag_receipts() -> Result<()> {
         cache_refresh: CacheRefreshPolicy::ForceRefresh,
         checksum_policy: ChecksumPolicy::SkipChecksum,
         fs: &fs,
+        probe: &probe,
+        env: &env,
         http: &http,
         extractor: &ext_ok,
         platform: &mac,
@@ -2355,6 +2501,8 @@ fn tier2_github_sidecar_extractor_and_download_errors() -> Result<()> {
     );
     http.register_binary(tar_url.clone(), b"rc".to_vec());
     let ext_ok = MockArchiveExtractor::new(&fs).with_file("bin/rook", b"exe");
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
 
     let run = |root: &str,
                cs: ChecksumPolicy,
@@ -2369,6 +2517,8 @@ fn tier2_github_sidecar_extractor_and_download_errors() -> Result<()> {
             cache_refresh: CacheRefreshPolicy::ForceRefresh,
             checksum_policy: cs,
             fs: &fs,
+            probe: &probe,
+            env: &env,
             http: h,
             extractor: ex,
             platform: &mac,
@@ -2410,5 +2560,743 @@ fn tier2_github_sidecar_extractor_and_download_errors() -> Result<()> {
         run("/c_dl_fail", ChecksumPolicy::SkipChecksum, &http, &ext_ok).is_err(),
         "dl fail",
     )?;
+    Ok(())
+}
+
+/// Tests `SiblingBuildSystem::EdgCmake` across missing `CMakeLists.txt`, `src/version.h` variants,
+/// `ReleasePreferred` vs `DebugPreferred` build-dir ordering, backend-macro filtering, and `sibling_dir_aliases`.
+#[test]
+fn edg_cmake_sibling_discovery_aliases_version_header_and_profile_order() -> Result<()> {
+    let mac = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
+    let edg_llvm_id = CompilerId::try_new("edg-llvm")?;
+    let cpfe_bins = [BinaryName::try_new("cpfe")?];
+    let edg_src = MaintainedSourceSpec::new(
+        SiblingDirName::try_new("edgcpp-compiler")?,
+        GithubRepoSlug::try_new("SamuelMarks/edgcpp-compiler")?,
+        CompanionLayout::EdgLlvmBackend,
+    )
+    .with_sibling_alias(SiblingDirName::try_new("edgcpp-compiler-multibackend")?)
+    .with_build_system(SiblingBuildSystem::EdgCmake);
+
+    let fs = InMemoryFileSystem::new();
+    let mut probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
+
+    // 1. Missing `CMakeLists.txt`
+    let missing_cmake = inspect_single_sibling_repo(
+        &edg_llvm_id,
+        &cpfe_bins,
+        &edg_src,
+        Path::new("/sib/edgcpp-compiler"),
+        "edgcpp-compiler",
+        TargetBuildProfilePreference::ReleasePreferred,
+        CompanionCheckContext {
+            fs: &fs,
+            probe: &probe,
+            env: &env,
+            platform: &mac,
+        },
+    );
+    check(
+        matches!(missing_cmake, Err(Error::SiblingRepoInvalid { reason, .. }) if reason.contains("CMakeLists.txt")),
+        "missing CMakeLists.txt rejected",
+    )?;
+
+    // 2. `CMakeLists.txt` present, absent `src/version.h`, directory named `cpfe` skipped, no binaries -> default miss reason
+    let alias_repo = Path::new("/sib/edgcpp-compiler-multibackend");
+    fs.write_bytes(&alias_repo.join("CMakeLists.txt"), b"project(edgcpp)\n")?;
+    fs.create_dir_all(&alias_repo.join("build/release/bin/cpfe"))?;
+    let no_bin = inspect_single_sibling_repo(
+        &edg_llvm_id,
+        &cpfe_bins,
+        &edg_src,
+        alias_repo,
+        "edgcpp-compiler-multibackend",
+        TargetBuildProfilePreference::ReleasePreferred,
+        CompanionCheckContext {
+            fs: &fs,
+            probe: &probe,
+            env: &env,
+            platform: &mac,
+        },
+    );
+    check(
+        matches!(no_bin, Err(Error::SiblingRepoInvalid { reason, .. }) if reason.contains("no pre-built binary")),
+        "absent CMake binary yields descriptive miss",
+    )?;
+
+    // 3. `src/version.h` malformed/empty lines fallback to `0.0.0`, and build tree lacking LLVM macro surfaces companion error
+    fs.write_bytes(
+        &alias_repo.join("src/version.h"),
+        concat!(
+            "/* comment */\n",
+            "#define OTHER_MACRO 1\n",
+            "#define VERSION_NUMBER 67\n",
+            "#define VERSION_NUMBER \"unclosed\n",
+            "#define VERSION_NUMBER \"   \"\n",
+        )
+        .as_bytes(),
+    )?;
+    let gcc_only_cpfe = alias_repo.join("build/gcc-be-release/bin/cpfe");
+    fs.write_bytes(&gcc_only_cpfe, b"elf")?;
+    probe.register_probe_with_args(
+        gcc_only_cpfe,
+        vec![CommandArg::try_new("--dump_configuration")?],
+        Ok("#define BACK_END_IS_GCC_GEN_BE 1\n".to_string()),
+    );
+    let wrong_macro = inspect_single_sibling_repo(
+        &edg_llvm_id,
+        &cpfe_bins,
+        &edg_src,
+        alias_repo,
+        "edgcpp-compiler-multibackend",
+        TargetBuildProfilePreference::ReleasePreferred,
+        CompanionCheckContext {
+            fs: &fs,
+            probe: &probe,
+            env: &env,
+            platform: &mac,
+        },
+    );
+    check(
+        matches!(wrong_macro, Err(Error::SiblingRepoInvalid { reason, .. }) if reason.contains("BACK_END_IS_LLVM_GEN_BE")),
+        "GCC-only build tree rejected for edg-llvm with macro diagnostic",
+    )?;
+    verify_edg_cmake_profile_order(
+        &fs,
+        &mut probe,
+        &env,
+        &mac,
+        &edg_llvm_id,
+        &cpfe_bins,
+        &edg_src,
+    )
+}
+
+/// Verifies `ReleasePreferred` vs `DebugPreferred` `CMake` build directory ordering and `sibling_dir_aliases`.
+///
+/// # Arguments
+///
+/// * `fs` - Virtual filesystem.
+/// * `probe` - Mutable mock system probe.
+/// * `env` - Mock environment lookup.
+/// * `mac` - Target platform descriptor.
+/// * `edg_llvm_id` - Compiler identifier.
+/// * `cpfe_bins` - Candidate executable names.
+/// * `edg_src` - Maintained source spec with alias and `EdgCmake`.
+///
+/// # Errors
+///
+/// Returns [`Error`] if probing or validation fails.
+fn verify_edg_cmake_profile_order(
+    fs: &InMemoryFileSystem,
+    probe: &mut MockSystemProbe,
+    env: &MapEnvLookup,
+    mac: &PlatformInfo,
+    edg_llvm_id: &CompilerId,
+    cpfe_bins: &[BinaryName],
+    edg_src: &MaintainedSourceSpec,
+) -> Result<()> {
+    let alias_repo = Path::new("/sib/edgcpp-compiler-multibackend");
+    fs.write_bytes(
+        &alias_repo.join("src/version.h"),
+        b"#define VERSION_NUMBER \"6.7\"\n",
+    )?;
+    let rel_multi_cpfe = alias_repo.join("build/multibackend-release/bin/cpfe");
+    let dbg_llvm_cpfe = alias_repo.join("build/llvm-debug/bin/cpfe");
+    fs.write_bytes(&rel_multi_cpfe, b"elf")?;
+    fs.write_bytes(&dbg_llvm_cpfe, b"elf")?;
+    for bin_p in [&rel_multi_cpfe, &dbg_llvm_cpfe] {
+        probe.register_probe_with_args(
+            bin_p.clone(),
+            vec![CommandArg::try_new("--dump_configuration")?],
+            Ok("#define BACK_END_IS_LLVM_GEN_BE 1\n#define BACK_END_IS_GCC_GEN_BE 1\n".to_string()),
+        );
+    }
+
+    let cctx = CompanionCheckContext {
+        fs,
+        probe,
+        env,
+        platform: mac,
+    };
+    let rel_hit = probe_sibling_wip(
+        edg_llvm_id,
+        cpfe_bins,
+        edg_src,
+        &[PathBuf::from("/sib")],
+        TargetBuildProfilePreference::ReleasePreferred,
+        cctx,
+    );
+    check(
+        matches!(
+            rel_hit,
+            SiblingProbeOutcome::Found(ref r)
+                if r.executable == rel_multi_cpfe
+                    && r.provenance_version.as_str().contains("6.7-wip")
+        ),
+        "ReleasePreferred selects multibackend-release via sibling_dir_aliases",
+    )?;
+
+    let dbg_hit = probe_sibling_wip(
+        edg_llvm_id,
+        cpfe_bins,
+        edg_src,
+        &[PathBuf::from("/sib")],
+        TargetBuildProfilePreference::DebugPreferred,
+        cctx,
+    );
+    check(
+        matches!(dbg_hit, SiblingProbeOutcome::Found(ref r) if r.executable == dbg_llvm_cpfe),
+        "DebugPreferred selects llvm-debug ahead of release dirs",
+    )
+}
+
+/// Tests `EdgLlvmBackend`, `EdgCBackend`, and `EdgGccBackend` (`--dump_configuration`, `libedg_gcc_eh_rt.a`,
+/// `EDG_LIBGCCJIT_PATH`, OS `libgccjit` search, and `SystemPath` companion miss diagnostics).
+#[test]
+fn edg_llvm_c_and_gcc_companion_layouts_and_system_path_miss_detail() -> Result<()> {
+    let mac = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
+    let cid = CompilerId::try_new("edg-gcc")?;
+    let fs = InMemoryFileSystem::new();
+    let mut probe = MockSystemProbe::new();
+    let empty_env = MapEnvLookup::new();
+
+    let broken_cpfe = PathBuf::from("/cpfe");
+    probe.register_binary("cpfe", broken_cpfe.clone(), "edg 6.7");
+    probe.register_probe_with_args(
+        broken_cpfe.clone(),
+        vec![CommandArg::try_new("--dump_configuration")?],
+        Err("dump failed".to_string()),
+    );
+
+    // SystemPathOnly with a PATH binary (`/cpfe`, shallow parent `/`) that fails companion verification
+    let edg_llvm_src = MaintainedSourceSpec::new(
+        SiblingDirName::try_new("edgcpp-compiler")?,
+        GithubRepoSlug::try_new("SamuelMarks/edgcpp-compiler")?,
+        CompanionLayout::EdgLlvmBackend,
+    );
+    let http = MockReleaseHttpClient::new(&fs);
+    let ext = MockArchiveExtractor::new(&fs);
+    let sys_only_disc = DiscoveryConfig {
+        resolution_policy: ResolutionPolicy::SystemPathOnly,
+        ..DiscoveryConfig::default()
+    };
+    let sys_err = resolve_maintained_toolchain(
+        &CompilerId::try_new("edg-llvm")?,
+        &LanguageId::c(),
+        &[BinaryName::try_new("cpfe")?],
+        &edg_llvm_src,
+        &ResolverContext::new(&sys_only_disc, &fs, &probe, &http, &ext, &empty_env, &mac),
+    );
+    check(
+        matches!(sys_err, Err(ref msg) if msg.contains("failed probing '--dump_configuration'")),
+        "SystemPath companion failure recorded in diagnostic",
+    )?;
+    for bad_layout in [CompanionLayout::EdgCBackend, CompanionLayout::EdgGccBackend] {
+        check(
+            resolve_companion_artifacts(
+                &cid,
+                bad_layout,
+                &broken_cpfe,
+                Path::new("/sib/edg"),
+                CompanionCheckContext {
+                    fs: &fs,
+                    probe: &probe,
+                    env: &empty_env,
+                    platform: &mac,
+                },
+            )
+            .is_err(),
+            "EdgCBackend and EdgGccBackend propagate --dump_configuration errors",
+        )?;
+    }
+
+    // EdgCBackend macro pass
+    let c_exe = PathBuf::from("/sib/edg/build/bin/cpfe");
+    probe.register_probe_with_args(
+        c_exe.clone(),
+        vec![CommandArg::try_new("--dump_configuration")?],
+        Ok("#define BACK_END_IS_C_GEN_BE 1\n".to_string()),
+    );
+    let c_ok = resolve_companion_artifacts(
+        &CompilerId::try_new("edg-c-clang")?,
+        CompanionLayout::EdgCBackend,
+        &c_exe,
+        Path::new("/sib/edg"),
+        CompanionCheckContext {
+            fs: &fs,
+            probe: &probe,
+            env: &empty_env,
+            platform: &mac,
+        },
+    );
+    check(c_ok.is_ok(), "EdgCBackend succeeds when macro present")?;
+    Ok(())
+}
+
+/// Tests `EdgGccBackend` across `libedg_gcc_eh_rt.a`, `EDG_LIBGCCJIT_PATH`, and Homebrew `libgccjit` discovery.
+#[test]
+fn edg_gcc_companion_eh_runtime_and_libgccjit_discovery() -> Result<()> {
+    let mac = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
+    let cid = CompilerId::try_new("edg-gcc")?;
+    let fs = InMemoryFileSystem::new();
+    let mut probe = MockSystemProbe::new();
+    let empty_env = MapEnvLookup::new();
+    let c_exe = PathBuf::from("/sib/edg/build/bin/cpfe");
+
+    // EdgGccBackend: exercise parentless (`""`), shallow (`"/cpfe"`), and nested (`"/sib/edg/build/bin/cpfe"`) paths
+    for p in [Path::new(""), Path::new("/cpfe"), c_exe.as_path()] {
+        probe.register_probe_with_args(
+            p.to_path_buf(),
+            vec![CommandArg::try_new("--dump_configuration")?],
+            Ok("#define BACK_END_IS_GCC_GEN_BE 1\n".to_string()),
+        );
+    }
+    check(
+        resolve_companion_artifacts(
+            &cid,
+            CompanionLayout::EdgGccBackend,
+            Path::new(""),
+            Path::new("/sib/edg"),
+            CompanionCheckContext {
+                fs: &fs,
+                probe: &probe,
+                env: &empty_env,
+                platform: &mac,
+            },
+        )
+        .is_err()
+            && resolve_companion_artifacts(
+                &cid,
+                CompanionLayout::EdgGccBackend,
+                Path::new("/cpfe"),
+                Path::new("/sib/edg"),
+                CompanionCheckContext {
+                    fs: &fs,
+                    probe: &probe,
+                    env: &empty_env,
+                    platform: &mac,
+                },
+            )
+            .is_err(),
+        "EdgGccBackend fails cleanly when libedg_gcc_eh_rt.a is missing",
+    )?;
+
+    // Add `libedg_gcc_eh_rt.a` under `install_root/lib`, test missing `libgccjit` across empty/whitespace/nonexistent `EDG_LIBGCCJIT_PATH`
+    fs.write_bytes(Path::new("/sib/edg/lib/libedg_gcc_eh_rt.a"), b"ar")?;
+    for bad_env_val in ["   ", "/missing/libgccjit.0.dylib"] {
+        let bad_env = MapEnvLookup::new().with_var("EDG_LIBGCCJIT_PATH", bad_env_val);
+        check(
+            matches!(
+                resolve_companion_artifacts(
+                    &cid,
+                    CompanionLayout::EdgGccBackend,
+                    Path::new(""),
+                    Path::new("/sib/edg"),
+                    CompanionCheckContext { fs: &fs, probe: &probe, env: &bad_env, platform: &mac },
+                ),
+                Err(ref msg) if msg.contains("libgccjit")
+            ),
+            "missing libgccjit rejected",
+        )?;
+    }
+
+    fs.write_bytes(Path::new("/custom/libgccjit.0.dylib"), b"dylib")?;
+    let explicit_env =
+        MapEnvLookup::new().with_var("EDG_LIBGCCJIT_PATH", " /custom/libgccjit.0.dylib ");
+    let (_, env_from_explicit) = lift(resolve_companion_artifacts(
+        &cid,
+        CompanionLayout::EdgGccBackend,
+        &c_exe,
+        Path::new("/sib/edg"),
+        CompanionCheckContext {
+            fs: &fs,
+            probe: &probe,
+            env: &explicit_env,
+            platform: &mac,
+        },
+    ))?;
+    fs.write_bytes(
+        Path::new("/opt/homebrew/opt/libgccjit/lib/gcc/current/libgccjit.0.dylib"),
+        b"dylib",
+    )?;
+    let (_, env_from_brew) = lift(resolve_companion_artifacts(
+        &cid,
+        CompanionLayout::EdgGccBackend,
+        &c_exe,
+        Path::new("/sib/edg"),
+        CompanionCheckContext {
+            fs: &fs,
+            probe: &probe,
+            env: &empty_env,
+            platform: &mac,
+        },
+    ))?;
+    check(
+        env_from_explicit
+            .values()
+            .any(|v| v.as_str() == "/custom/libgccjit.0.dylib")
+            && env_from_brew
+                .values()
+                .any(|v| v.as_str().contains("libgccjit.0.dylib")),
+        "explicit and Homebrew libgccjit wired into extra_env",
+    )
+}
+
+/// Tests `CompanionLayout::EdgCpBackend` (`discover_edg_cp_sys_includes` and `parse_preprocessor_sys_includes`)
+/// across macOS (`aarch64` & `x86_64`), Windows, Linux, `host_stl_predef.h`, and framework filtering.
+#[test]
+fn edg_cp_backend_sys_include_discovery_across_all_platforms() -> Result<()> {
+    let cid = CompilerId::try_new("edgxx-cp-clangxx")?;
+    let mac_arm = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
+    let mac_x64 = PlatformInfo::new(OsKind::MacOs, ArchKind::X86_64);
+    let win_x64 = PlatformInfo::new(OsKind::Windows, ArchKind::X86_64);
+    let linux_x64 = PlatformInfo::new(OsKind::Linux, ArchKind::X86_64);
+
+    let fs = InMemoryFileSystem::new();
+    let env = MapEnvLookup::new();
+    let empty_probe = MockSystemProbe::new();
+    let cp_exe = PathBuf::from("/sib/edg/build-rel/bin/cpfe-cp");
+    let root_dir = Path::new("/sib/edg");
+
+    // 1. No host C++ compiler on `probe`, exercising Mac (`clangxx` & `gxx`), Windows, and Linux
+    let gxx_cid = CompilerId::try_new("edgxx-cp-gxx")?;
+    for (active_cid, plat, exe_p, expected_flag) in [
+        (&cid, &mac_arm, Path::new(""), "--target=macos_arm64"),
+        (
+            &cid,
+            &mac_x64,
+            Path::new("/cpfe-cp"),
+            "--target=macos_x86_64",
+        ),
+        (&cid, &mac_arm, cp_exe.as_path(), "--clang"),
+        (&gxx_cid, &mac_arm, cp_exe.as_path(), "--g++"),
+        (&cid, &win_x64, cp_exe.as_path(), "--microsoft"),
+        (&cid, &linux_x64, cp_exe.as_path(), "--g++"),
+    ] {
+        let (flags, _) = lift(resolve_companion_artifacts(
+            active_cid,
+            CompanionLayout::EdgCpBackend,
+            exe_p,
+            root_dir,
+            CompanionCheckContext {
+                fs: &fs,
+                probe: &empty_probe,
+                env: &env,
+                platform: plat,
+            },
+        ))?;
+        check(
+            flags.iter().any(|f| f.as_str() == expected_flag),
+            "platform dialect flag injected for cpfe-cp",
+        )?;
+    }
+
+    // 2. Host `clang++` present, `-E -x c++ - -v` fails -> graceful fallback with both `host_stl_predef.h` locations present
+    fs.write_bytes(
+        Path::new("/sib/edg/build-rel/tests/gcc_be/host_stl_predef.h"),
+        b"// predef 1\n",
+    )?;
+    fs.write_bytes(
+        Path::new("/sib/edg/include_c++/host_stl_predef.h"),
+        b"// predef 2\n",
+    )?;
+    let mut cxx_probe = MockSystemProbe::new();
+    let clangxx_path = PathBuf::from("/usr/bin/clang++");
+    cxx_probe.register_binary("clang++", clangxx_path.clone(), "clang version 19.1.0");
+    let query_args = vec![
+        CommandArg::try_new("-E")?,
+        CommandArg::try_new("-x")?,
+        CommandArg::try_new("c++")?,
+        CommandArg::try_new("-")?,
+        CommandArg::try_new("-v")?,
+    ];
+    cxx_probe.register_probe_with_args(
+        clangxx_path,
+        query_args,
+        Err("preprocessor failed".to_string()),
+    );
+    let (predef_flags, _) = lift(resolve_companion_artifacts(
+        &cid,
+        CompanionLayout::EdgCpBackend,
+        &cp_exe,
+        root_dir,
+        CompanionCheckContext {
+            fs: &fs,
+            probe: &cxx_probe,
+            env: &env,
+            platform: &mac_arm,
+        },
+    ))?;
+    check(
+        predef_flags
+            .iter()
+            .filter(|f| f.as_str().starts_with("--preinclude="))
+            .count()
+            == 2,
+        "both build-tree and root host_stl_predef.h preincludes injected",
+    )?;
+    verify_edg_cp_preprocessor_parsing(&cid, &cp_exe, root_dir, &fs, &mut cxx_probe, &env, &mac_arm)
+}
+
+/// Verifies `parse_preprocessor_sys_includes` across closed and unclosed `#include <...>` blocks.
+///
+/// # Arguments
+///
+/// * `cid` - Compiler identifier.
+/// * `cp_exe` - `cpfe-cp` binary path.
+/// * `root_dir` - Sibling repository root.
+/// * `fs` - Virtual filesystem.
+/// * `cxx_probe` - Mutable mock system probe.
+/// * `env` - Mock environment lookup.
+/// * `mac_arm` - macOS arm64 platform descriptor.
+///
+/// # Errors
+///
+/// Returns [`Error`] if include-path extraction fails.
+fn verify_edg_cp_preprocessor_parsing(
+    cid: &CompilerId,
+    cp_exe: &Path,
+    root_dir: &Path,
+    fs: &InMemoryFileSystem,
+    cxx_probe: &mut MockSystemProbe,
+    env: &MapEnvLookup,
+    mac_arm: &PlatformInfo,
+) -> Result<()> {
+    let linux_x64 = PlatformInfo::new(OsKind::Linux, ArchKind::X86_64);
+    let clangxx_path = PathBuf::from("/usr/bin/clang++");
+    let query_args = vec![
+        CommandArg::try_new("-E")?,
+        CommandArg::try_new("-x")?,
+        CommandArg::try_new("c++")?,
+        CommandArg::try_new("-")?,
+        CommandArg::try_new("-v")?,
+    ];
+    fs.create_dir_all(Path::new("/usr/include/c++/v1"))?;
+    fs.create_dir_all(Path::new("/usr/local/include"))?;
+    let verbose_with_end = concat!(
+        "Apple clang version 17.0.0\n",
+        "#include \"...\" search starts here:\n",
+        "#include <...> search starts here:\n",
+        "   \n",
+        " /usr/include/c++/v1\n",
+        " /System/Library/Frameworks (framework directory)\n",
+        " /missing/include/dir\n",
+        " /usr/local/include\n",
+        "End of search list.\n",
+        " /ignored/after/end\n",
+    );
+    cxx_probe.register_probe_with_args(
+        clangxx_path.clone(),
+        query_args.clone(),
+        Ok(verbose_with_end.to_string()),
+    );
+    let (sys_flags, _) = lift(resolve_companion_artifacts(
+        cid,
+        CompanionLayout::EdgCpBackend,
+        cp_exe,
+        root_dir,
+        CompanionCheckContext {
+            fs,
+            probe: cxx_probe,
+            env,
+            platform: mac_arm,
+        },
+    ))?;
+    check(
+        sys_flags
+            .iter()
+            .any(|f| f.as_str() == "/usr/include/c++/v1")
+            && sys_flags.iter().any(|f| f.as_str() == "/usr/local/include")
+            && !sys_flags
+                .iter()
+                .any(|f| f.as_str().contains("framework directory")),
+        "existing sys_include dirs added and framework/missing dirs skipped",
+    )?;
+
+    cxx_probe.register_probe_with_args(
+        clangxx_path,
+        query_args,
+        Ok("#include <...> search starts here:\n /usr/include/c++/v1\n".to_string()),
+    );
+    let (unclosed_flags, _) = lift(resolve_companion_artifacts(
+        cid,
+        CompanionLayout::EdgCpBackend,
+        cp_exe,
+        root_dir,
+        CompanionCheckContext {
+            fs,
+            probe: cxx_probe,
+            env,
+            platform: &linux_x64,
+        },
+    ))?;
+    check(
+        unclosed_flags
+            .iter()
+            .any(|f| f.as_str() == "/usr/include/c++/v1"),
+        "unclosed search block still collects existing include dirs",
+    )
+}
+
+/// Tests multi-flavor Tier-2 GitHub Release caching (`<matched_prefix>-<triple>`, `.cbench-toolchain-<id>.json`,
+/// and `latest-<id>-<triple>.json`) across `UseCached`, `OfflineCacheOnly`, `ForceRefresh`, and fallback prefixes.
+#[test]
+fn edg_flavored_github_release_cache_slots_and_refresh_policies() -> Result<()> {
+    let mac = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
+    let edg_c_id = CompilerId::try_new("edg-llvm")?;
+    let edg_cxx_id = CompilerId::try_new("edgxx-llvm")?;
+    let cpfe_bins = [BinaryName::try_new("cpfe")?];
+    let edgxx_bins = [BinaryName::try_new("edg++")?];
+    let prefixes = vec![
+        ReleaseAssetPrefix::try_new("edgcpp+llvm+gcc")?,
+        ReleaseAssetPrefix::try_new("edgcpp+llvm")?,
+    ];
+    let edg_src = MaintainedSourceSpec::new(
+        SiblingDirName::try_new("edgcpp-compiler")?,
+        GithubRepoSlug::try_new("SamuelMarks/edgcpp-compiler")?,
+        CompanionLayout::EdgLlvmBackend,
+    )
+    .with_asset_prefixes(prefixes);
+
+    let fs = InMemoryFileSystem::new();
+    let mut probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
+    let mut http = MockReleaseHttpClient::new(&fs);
+
+    // 1. Unified `edgcpp+llvm+gcc` archive downloaded once, cached per-compiler under `edgcpp+llvm+gcc-aarch64-apple-darwin`
+    let combo_url = DownloadUrl::try_new(
+        "https://github.com/SamuelMarks/edgcpp-compiler/releases/download/v6.7.0/edgcpp+llvm+gcc-v6.7.0-macos-aarch64.tar.gz",
+    )?;
+    http.register_text(
+        edg_src.github_repo.latest_release_api_url(),
+        r#"{"tag_name":"v6.7.0","assets":[
+            {"name":"edgcpp+llvm+gcc-v6.7.0-macos-aarch64.tar.gz","browser_download_url":"https://github.com/SamuelMarks/edgcpp-compiler/releases/download/v6.7.0/edgcpp+llvm+gcc-v6.7.0-macos-aarch64.tar.gz"}
+        ]}"#,
+    );
+    http.register_binary(combo_url, b"edg_tar".to_vec());
+
+    let slot_dir = PathBuf::from(
+        "/cache_edg/toolchains/SamuelMarks-edgcpp-compiler/v6.7.0/edgcpp+llvm+gcc-aarch64-apple-darwin",
+    );
+    for rel_bin in ["bin/cpfe", "bin/edg++"] {
+        probe.register_probe_with_args(
+            slot_dir.join(rel_bin),
+            vec![CommandArg::try_new("--dump_configuration")?],
+            Ok("#define BACK_END_IS_LLVM_GEN_BE 1\n".to_string()),
+        );
+    }
+    let extractor = MockArchiveExtractor::new(&fs)
+        .with_file("bin/cpfe", b"cpfe_bin")
+        .with_file("bin/edg++", b"edgxx_bin");
+
+    let base_req = GithubReleaseRequest {
+        compiler_id: &edg_c_id,
+        binaries: &cpfe_bins,
+        source: &edg_src,
+        cache_root: Path::new("/cache_edg"),
+        network_policy: NetworkPolicy::AllowNetwork,
+        cache_refresh: CacheRefreshPolicy::UseCached,
+        checksum_policy: ChecksumPolicy::SkipChecksum,
+        fs: &fs,
+        probe: &probe,
+        env: &env,
+        http: &http,
+        extractor: &extractor,
+        platform: &mac,
+    };
+    let hit1 = resolve_github_latest_release(&base_req)?;
+    check(
+        hit1.executable == slot_dir.join("bin/cpfe")
+            && fs.exists(&slot_dir.join(".cbench-toolchain-edg-llvm.json"))
+            && fs.exists(Path::new(
+                "/cache_edg/toolchains/SamuelMarks-edgcpp-compiler/latest-edg-llvm-aarch64-apple-darwin.json",
+            )),
+        "edg-llvm unpacked into shared edgcpp+llvm+gcc slot with per-id receipt",
+    )?;
+
+    // Cached fast-path (`UseCached` and `OfflineCacheOnly`) + `ForceRefresh` tag-slot reuse + sibling `edgxx-llvm`
+    let hit_cached = resolve_github_latest_release(&GithubReleaseRequest {
+        network_policy: NetworkPolicy::OfflineCacheOnly,
+        ..base_req
+    })?;
+    let hit_refresh = resolve_github_latest_release(&GithubReleaseRequest {
+        cache_refresh: CacheRefreshPolicy::ForceRefresh,
+        ..base_req
+    })?;
+    let hit_cxx = resolve_github_latest_release(&GithubReleaseRequest {
+        compiler_id: &edg_cxx_id,
+        binaries: &edgxx_bins,
+        ..base_req
+    })?;
+    check(
+        hit_cached.executable == hit1.executable
+            && hit_refresh.executable == hit1.executable
+            && hit_cxx.executable == slot_dir.join("bin/edg++")
+            && fs.exists(&slot_dir.join(".cbench-toolchain-edgxx-llvm.json")),
+        "per-id receipts coexist in shared flavor directory",
+    )?;
+    Ok(())
+}
+
+/// Tests fallback to the second `ReleaseAssetPrefix` (`edgcpp+llvm`) when unified `edgcpp+llvm+gcc` is absent.
+#[test]
+fn edg_flavored_github_release_second_prefix_fallback() -> Result<()> {
+    let mac = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
+    let edg_c_id = CompilerId::try_new("edg-llvm")?;
+    let cpfe_bins = [BinaryName::try_new("cpfe")?];
+    let edg_src = MaintainedSourceSpec::new(
+        SiblingDirName::try_new("edgcpp-compiler")?,
+        GithubRepoSlug::try_new("SamuelMarks/edgcpp-compiler")?,
+        CompanionLayout::EdgLlvmBackend,
+    )
+    .with_asset_prefixes(vec![
+        ReleaseAssetPrefix::try_new("edgcpp+llvm+gcc")?,
+        ReleaseAssetPrefix::try_new("edgcpp+llvm")?,
+    ]);
+    let fs = InMemoryFileSystem::new();
+    let mut probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
+    let mut http = MockReleaseHttpClient::new(&fs);
+    let extractor = MockArchiveExtractor::new(&fs).with_file("bin/cpfe", b"cpfe_bin");
+    let single_url = DownloadUrl::try_new(
+        "https://github.com/SamuelMarks/edgcpp-compiler/releases/download/v6.7.1/edgcpp+llvm-v6.7.1-macos-aarch64.tar.gz",
+    )?;
+    http.register_text(
+        edg_src.github_repo.latest_release_api_url(),
+        r#"{"tag_name":"v6.7.1","assets":[
+            {"name":"edgcpp+llvm-v6.7.1-macos-aarch64.tar.gz","browser_download_url":"https://github.com/SamuelMarks/edgcpp-compiler/releases/download/v6.7.1/edgcpp+llvm-v6.7.1-macos-aarch64.tar.gz"}
+        ]}"#,
+    );
+    http.register_binary(single_url, b"llvm_only_tar".to_vec());
+    let single_slot = PathBuf::from(
+        "/cache_edg2/toolchains/SamuelMarks-edgcpp-compiler/v6.7.1/edgcpp+llvm-aarch64-apple-darwin",
+    );
+    probe.register_probe_with_args(
+        single_slot.join("bin/cpfe"),
+        vec![CommandArg::try_new("--dump_configuration")?],
+        Ok("#define BACK_END_IS_LLVM_GEN_BE 1\n".to_string()),
+    );
+    let hit_single = resolve_github_latest_release(&GithubReleaseRequest {
+        compiler_id: &edg_c_id,
+        binaries: &cpfe_bins,
+        source: &edg_src,
+        cache_root: Path::new("/cache_edg2"),
+        network_policy: NetworkPolicy::AllowNetwork,
+        cache_refresh: CacheRefreshPolicy::ForceRefresh,
+        checksum_policy: ChecksumPolicy::SkipChecksum,
+        fs: &fs,
+        probe: &probe,
+        env: &env,
+        http: &http,
+        extractor: &extractor,
+        platform: &mac,
+    })?;
+    check(
+        hit_single.executable == single_slot.join("bin/cpfe"),
+        "second flavor prefix edgcpp+llvm resolves into matching slot directory",
+    )?;
+
     Ok(())
 }

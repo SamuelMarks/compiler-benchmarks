@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use compiler_benchmarks::catalog::{CompilerCatalog, CompilerProbeReport, ProbeOutcome};
 use compiler_benchmarks::io::{FileSystem, InMemoryFileSystem};
 use compiler_benchmarks::model::{
-    BenchmarkSuite, BenchmarkTest, CompilerSpec, ExecutionMode, OutputExpectation, StdoutMatcher,
+    BenchmarkSuite, BenchmarkTest, CompilerSpec, ExecutionMode, OutputExpectation,
+    PipelineTaxonomy, StdoutMatcher,
 };
 use compiler_benchmarks::platform::PlatformInfo;
 use compiler_benchmarks::process::{
@@ -21,9 +22,10 @@ use compiler_benchmarks::report::{
 use compiler_benchmarks::runner::{BenchmarkHarness, RunConfig};
 use compiler_benchmarks::stats::{MetricSummary, RelativeComparison};
 use compiler_benchmarks::types::{
-    BackendSelection, BinaryName, ByteSize, CompilerDisplayName, CompilerId, DetectedVersion,
-    DurationSeconds, ExitStatusCode, LanguageId, OptimizationProfile, ReportFormat, RunCount,
-    RunScope, SuiteName, TestName, VerificationPolicy, WarmupCount,
+    BackendFamily, BackendSelection, BinaryName, ByteSize, CommandArg, CompilerDisplayName,
+    CompilerFrontend, CompilerId, DetectedVersion, DurationSeconds, ExitStatusCode, LanguageId,
+    OptimizationProfile, ReportFormat, RunCount, RunScope, SuiteName, TestKind, TestName,
+    TranspileStage, VerificationPolicy, WarmupCount,
 };
 use compiler_benchmarks::{Error, Result};
 
@@ -150,6 +152,7 @@ fn unit_formatters_and_inventory_exporters() -> Result<()> {
             outcome: ProbeOutcome::Installed {
                 executable: PathBuf::from("/bin/cob-a"),
                 runtime_executable: None,
+                downstream_executable: None,
                 version: DetectedVersion::try_from_probe_output("1.0 | patch")?,
                 origin: Box::new(compiler_benchmarks::CompilerSourceOrigin::SystemPath),
                 extra_compile_args: Vec::new(),
@@ -473,12 +476,13 @@ fn harness_host_execution_and_error_branches() -> Result<()> {
         name: CompilerDisplayName::try_new("CBench Mock")?,
         language: LanguageId::r(),
         binaries: vec![BinaryName::try_new(cbench_path.to_string_lossy())?],
-        version_args: vec![compiler_benchmarks::types::CommandArg::try_new(
-            "--version",
-        )?],
+        version_args: vec![CommandArg::try_new("--version")?],
         version_match: None,
+        version_exclude: None,
         version_strategy: compiler_benchmarks::VersionProbeStrategy::CliBanner,
         source: None,
+        taxonomy: None,
+        phase_timing_flag: None,
         mode: ExecutionMode::DirectInterpret {
             run_template: vec!["--version".to_string()],
         },
@@ -756,6 +760,7 @@ fn verify_bad_template_harness_errors(
     );
     bad_compile_spec.mode = ExecutionMode::AheadOfTime {
         compile_template: vec!["{bad}".to_string()],
+        object_compile_template: None,
         run_template: Vec::new(),
     };
     check(
@@ -782,4 +787,685 @@ fn verify_bad_template_harness_errors(
     )?;
 
     Ok(())
+}
+
+/// Builds a custom `TranspiledAheadOfTime` [`CompilerSpec`] for C factorial harness tests.
+///
+/// # Arguments
+///
+/// * `id` - Compiler identifier.
+/// * `taxonomy` - Optional `(Frontend × Backend)` taxonomy.
+/// * `with_timing` - Whether to attach `--timing` preflight flag.
+///
+/// # Returns
+///
+/// Returns the configured [`CompilerSpec`].
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidIdentifier`] if any identifier fails validation.
+fn build_transpiled_c_spec(
+    id: &str,
+    taxonomy: Option<PipelineTaxonomy>,
+    with_timing: bool,
+) -> Result<CompilerSpec> {
+    let mut spec = CompilerSpec {
+        id: CompilerId::try_new(id)?,
+        name: CompilerDisplayName::try_new(id)?,
+        language: LanguageId::c(),
+        binaries: vec![BinaryName::try_new("cpfe")?],
+        version_args: vec![CommandArg::try_new("--version")?],
+        version_match: None,
+        version_exclude: None,
+        version_strategy: compiler_benchmarks::VersionProbeStrategy::CliBanner,
+        source: None,
+        taxonomy,
+        phase_timing_flag: None,
+        mode: ExecutionMode::TranspiledAheadOfTime {
+            stage1_template: vec![
+                "--backend=c".to_string(),
+                "{input}".to_string(),
+                "-o".to_string(),
+                "{intermediate}".to_string(),
+            ],
+            intermediate_extension: "int.c".to_string(),
+            downstream_binaries: vec![BinaryName::try_new("clang")?],
+            downstream_version_exclude: None,
+            stage2_compile_template: vec![
+                "{intermediate}".to_string(),
+                "-o".to_string(),
+                "{output}".to_string(),
+            ],
+            stage2_object_template: None,
+            run_template: vec!["{program_args}".to_string()],
+        },
+        profiles: BTreeMap::new(),
+    };
+    if with_timing {
+        spec = spec.with_phase_timing_flag(CommandArg::try_new("--timing")?);
+    }
+    Ok(spec)
+}
+
+/// Enqueues one two-stage transpiled execution sequence onto `runner`.
+///
+/// # Arguments
+///
+/// * `runner` - Scripted [`MockProcessRunner`].
+/// * `stage1_stderr` - Stderr emitted by Stage-1 preflight.
+/// * `stdout` - Verification `stdout`.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidMetricValue`] if duration creation fails.
+fn enqueue_transpiled_run(
+    runner: &MockProcessRunner,
+    stage1_stderr: &str,
+    stdout: &str,
+) -> Result<()> {
+    for stderr in [stage1_stderr, ""] {
+        runner.push_captured(Ok(CommandOutput {
+            exit_code: Some(ExitStatusCode::SUCCESS),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+        }));
+    }
+    for wall in [0.03, 0.06] {
+        runner.push_timed(Ok(TimedRunSample {
+            exit_code: Some(ExitStatusCode::SUCCESS),
+            wall_time: DurationSeconds::try_new(wall)?,
+            user_time: DurationSeconds::try_new(0.01)?,
+            system_time: DurationSeconds::try_new(0.005)?,
+            peak_rss: Some(ByteSize::new(8192)),
+        }));
+    }
+    runner.push_captured(Ok(CommandOutput {
+        exit_code: Some(ExitStatusCode::SUCCESS),
+        stdout: stdout.to_string(),
+        stderr: String::new(),
+    }));
+    runner.push_timed(Ok(TimedRunSample {
+        exit_code: Some(ExitStatusCode::SUCCESS),
+        wall_time: DurationSeconds::try_new(0.004)?,
+        user_time: DurationSeconds::ZERO,
+        system_time: DurationSeconds::ZERO,
+        peak_rss: Some(ByteSize::new(2048)),
+    }));
+    Ok(())
+}
+
+/// Tests `ExecutionMode::TranspiledAheadOfTime` under `FullBenchmark`, `VerifyOnly`, and all Stage-1/Stage-2 failure modes.
+#[test]
+fn transpiled_two_stage_full_benchmark_verify_only_and_error_branches() -> Result<()> {
+    let linux = PlatformInfo::from_os_and_arch("linux", "x86_64");
+    let fs = InMemoryFileSystem::new();
+    let mut probe = MockSystemProbe::new();
+    probe.register_binary("cpfe", PathBuf::from("/bin/cpfe"), "edg 6.7");
+    probe.register_binary("clang", PathBuf::from("/bin/clang"), "clang 19.1");
+
+    let edg_c_clang = build_transpiled_c_spec(
+        "edg-c-clang",
+        Some(PipelineTaxonomy::new(
+            CompilerFrontend::Edg,
+            BackendFamily::TranspiledCLlvm,
+        )),
+        true,
+    )?;
+    let untaxed_trans = build_transpiled_c_spec("a-untaxed-trans", None, false)?;
+    let test = BenchmarkTest::new(TestName::try_new("alias")?)
+        .with_source(LanguageId::c(), PathBuf::from("/src/alias.c"))
+        .with_expectation(OutputExpectation {
+            exit_code: ExitStatusCode::SUCCESS,
+            stdout: StdoutMatcher::NormalizedTrimmed("42".to_string()),
+        });
+    let suite = BenchmarkSuite::new(SuiteName::try_new("TransSuite")?)
+        .with_test(test.clone())
+        .with_compiler(edg_c_clang.clone())
+        .with_compiler(untaxed_trans);
+
+    for idx in 1..=3 {
+        let dir = format!("/virtual-tmp/work-{idx}");
+        fs.write_bytes(&PathBuf::from(format!("{dir}/alias.int.c")), &[0_u8; 768])?;
+        fs.write_bytes(&PathBuf::from(format!("{dir}/alias")), &[0_u8; 4096])?;
+    }
+
+    let runner = MockProcessRunner::new();
+    let timing_stderr = concat!(
+        "Front end time                      0.11 (CPU)       0.12 (elapsed)\n",
+        "Back end time                       0.04 (CPU)       0.05 (elapsed)\n",
+        "Total compilation time              0.15 (CPU)       0.17 (elapsed)\n",
+    );
+    enqueue_transpiled_run(&runner, "", "42\n")?;
+    enqueue_transpiled_run(&runner, timing_stderr, "42\n")?;
+
+    let mut cfg = RunConfig::default()
+        .with_backend(BackendSelection::NativeOnly)
+        .with_verification(VerificationPolicy::VerifyOutput)
+        .with_scope(RunScope::FullBenchmark);
+    cfg.warmup_runs = WarmupCount::ZERO;
+    cfg.min_runs = RunCount::try_new(1)?;
+    cfg.max_runs = Some(RunCount::try_new(1)?);
+    cfg.min_time = DurationSeconds::ZERO;
+
+    let full_rep = BenchmarkHarness::with_dependencies(
+        cfg.clone(),
+        CompilerCatalog::empty(),
+        &fs,
+        &runner,
+        &probe,
+        linux.clone(),
+    )
+    .run(&suite)?;
+
+    let taxed_rec = full_rep
+        .tests
+        .first()
+        .and_then(|g| g.records.get(1))
+        .ok_or_else(|| Error::ConfigValidation {
+            message: "missing transpiled record".to_string(),
+        })?;
+    check(
+        taxed_rec.intermediate_size_bytes == Some(ByteSize::new(768))
+            && taxed_rec.artifact_size_bytes == Some(ByteSize::new(4096))
+            && taxed_rec.stage1_compile_stats.is_some()
+            && taxed_rec.stage2_compile_stats.is_some()
+            && taxed_rec
+                .edg_phase_breakdown
+                .and_then(|b| b.be_cpu_s)
+                .is_some()
+            && full_rep
+                .render(ReportFormat::Markdown)?
+                .contains("### Pipeline Factorial & Phase Breakdown")
+            && full_rep
+                .render(ReportFormat::Csv)?
+                .contains("transpiled-c-llvm"),
+        "TwoStage records intermediate size, stage1+stage2 stats, EDG timing, and breakdown tables",
+    )?;
+
+    for stderr in [timing_stderr, ""] {
+        runner.push_captured(Ok(CommandOutput {
+            exit_code: Some(ExitStatusCode::SUCCESS),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+        }));
+    }
+    let single_suite = BenchmarkSuite::new(SuiteName::try_new("VerifyTrans")?)
+        .with_test(test)
+        .with_compiler(edg_c_clang);
+    verify_two_stage_verify_only_and_errors(&fs, &runner, &probe, &linux, &cfg, &single_suite)
+}
+
+/// Verifies `VerifyOnly` execution and error branches for a single-compiler `TwoStage` suite.
+///
+/// # Arguments
+///
+/// * `fs` - Virtual filesystem.
+/// * `runner` - Scripted mock runner.
+/// * `probe` - Mock system probe.
+/// * `linux` - Platform descriptor.
+/// * `cfg` - Base `RunConfig`.
+/// * `single_suite` - Single-compiler `TranspiledAheadOfTime` suite.
+///
+/// # Errors
+///
+/// Returns [`Error`] if verification or error checks fail.
+fn verify_two_stage_verify_only_and_errors(
+    fs: &InMemoryFileSystem,
+    runner: &MockProcessRunner,
+    probe: &MockSystemProbe,
+    linux: &PlatformInfo,
+    cfg: &RunConfig,
+    single_suite: &BenchmarkSuite,
+) -> Result<()> {
+    let verify_rep = BenchmarkHarness::with_dependencies(
+        cfg.clone()
+            .with_scope(RunScope::VerifyOnly)
+            .with_verification(VerificationPolicy::SkipVerification),
+        CompilerCatalog::empty(),
+        fs,
+        runner,
+        probe,
+        linux.clone(),
+    )
+    .run(single_suite)?;
+    check(
+        verify_rep
+            .tests
+            .first()
+            .and_then(|g| g.records.first())
+            .is_some_and(|r| r.compile_stats.is_none() && r.stage1_compile_stats.is_none()),
+        "VerifyOnly TwoStage skips timing loops",
+    )?;
+
+    verify_two_stage_error_paths(single_suite, probe, linux, cfg)
+}
+
+/// Exercises every Stage-1 and Stage-2 error branch in `CompilePlan::TwoStage`.
+///
+/// # Arguments
+///
+/// * `suite` - Single-compiler `TranspiledAheadOfTime` suite.
+/// * `probe` - Mock system probe with `cpfe` and `clang`.
+/// * `linux` - Target platform descriptor.
+/// * `cfg` - Base `FullBenchmark` [`RunConfig`].
+///
+/// # Errors
+///
+/// Returns [`Error::ConfigValidation`] if any expected error branch does not trigger.
+fn verify_two_stage_error_paths(
+    suite: &BenchmarkSuite,
+    probe: &MockSystemProbe,
+    linux: &PlatformInfo,
+    cfg: &RunConfig,
+) -> Result<()> {
+    let fs = InMemoryFileSystem::new();
+    let runner = MockProcessRunner::new();
+    let h = BenchmarkHarness::with_dependencies(
+        cfg.clone(),
+        CompilerCatalog::empty(),
+        &fs,
+        &runner,
+        probe,
+        linux.clone(),
+    );
+    let ok_out = || {
+        Ok(CommandOutput {
+            exit_code: Some(ExitStatusCode::SUCCESS),
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    };
+
+    check(h.run(suite).is_err(), "stage1 spawn error")?;
+    runner.push_captured(Ok(CommandOutput {
+        exit_code: Some(ExitStatusCode::new(2)),
+        stdout: String::new(),
+        stderr: "edg error".to_string(),
+    }));
+    check(
+        matches!(
+            h.run(suite),
+            Err(Error::TranspilationStageFailed {
+                stage: TranspileStage::Stage1FrontendEmit,
+                ..
+            })
+        ),
+        "Stage1FrontendEmit error variant",
+    )?;
+
+    runner.push_captured(ok_out());
+    check(h.run(suite).is_err(), "missing intermediate .int.c error")?;
+
+    for idx in 4..=8 {
+        fs.write_bytes(
+            &PathBuf::from(format!("/virtual-tmp/work-{idx}/alias.int.c")),
+            b"int main(){}",
+        )?;
+    }
+    for idx in 7..=8 {
+        fs.write_bytes(
+            &PathBuf::from(format!("/virtual-tmp/work-{idx}/alias")),
+            b"elf",
+        )?;
+    }
+
+    runner.push_captured(ok_out());
+    check(h.run(suite).is_err(), "stage2 spawn error")?;
+
+    runner.push_captured(ok_out());
+    runner.push_captured(Ok(CommandOutput {
+        exit_code: Some(ExitStatusCode::new(1)),
+        stdout: String::new(),
+        stderr: "clang error".to_string(),
+    }));
+    check(
+        matches!(
+            h.run(suite),
+            Err(Error::TranspilationStageFailed {
+                stage: TranspileStage::Stage2DownstreamCompile,
+                ..
+            })
+        ),
+        "Stage2DownstreamCompile error variant",
+    )?;
+
+    for label in ["missing stage2 output artifact", "stage1 measure error"] {
+        runner.push_captured(ok_out());
+        runner.push_captured(ok_out());
+        check(h.run(suite).is_err(), label)?;
+    }
+
+    runner.push_captured(ok_out());
+    runner.push_captured(ok_out());
+    runner.push_timed(Ok(TimedRunSample {
+        exit_code: Some(ExitStatusCode::SUCCESS),
+        wall_time: DurationSeconds::try_new(0.02)?,
+        user_time: DurationSeconds::ZERO,
+        system_time: DurationSeconds::ZERO,
+        peak_rss: None,
+    }));
+    check(h.run(suite).is_err(), "stage2 measure error")?;
+    Ok(())
+}
+
+/// Builds the 6-compiler, 4-test factorial `(Frontend × Backend)` suite for ranking tests.
+///
+/// # Arguments
+///
+/// * `probe` - Mutable mock system probe receiving the 6 compiler binaries.
+///
+/// # Returns
+///
+/// Returns the configured [`BenchmarkSuite`].
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidIdentifier`] if identifier creation fails.
+fn build_factorial_ranking_suite(probe: &mut MockSystemProbe) -> Result<BenchmarkSuite> {
+    for name in [
+        "edg-llvm",
+        "edg-gcc",
+        "clang",
+        "edg-fe",
+        "clang-fe",
+        "untaxed-fe",
+    ] {
+        probe.register_binary(name, PathBuf::from(format!("/bin/{name}")), "1.0");
+    }
+    let edg_llvm = CompilerSpec::custom_aot(
+        CompilerId::try_new("a-edg-llvm")?,
+        CompilerDisplayName::try_new("EDG LLVM")?,
+        LanguageId::cpp(),
+        BinaryName::try_new("edg-llvm")?,
+    )
+    .with_taxonomy(PipelineTaxonomy::new(
+        CompilerFrontend::Edg,
+        BackendFamily::Llvm,
+    ))
+    .with_phase_timing_flag(CommandArg::try_new("--timing")?);
+    let edg_gcc = CompilerSpec::custom_aot(
+        CompilerId::try_new("b-edg-gcc")?,
+        CompilerDisplayName::try_new("EDG GCC")?,
+        LanguageId::cpp(),
+        BinaryName::try_new("edg-gcc")?,
+    )
+    .with_taxonomy(PipelineTaxonomy::new(
+        CompilerFrontend::Edg,
+        BackendFamily::Gcc,
+    ));
+    let clangxx = CompilerSpec::custom_aot(
+        CompilerId::try_new("c-clangxx")?,
+        CompilerDisplayName::try_new("Clang++")?,
+        LanguageId::cpp(),
+        BinaryName::try_new("clang")?,
+    )
+    .with_taxonomy(PipelineTaxonomy::new(
+        CompilerFrontend::Clang,
+        BackendFamily::Llvm,
+    ));
+    let edg_fe = build_fe_cpp_spec(
+        "d-edg-fe",
+        "edg-fe",
+        Some(PipelineTaxonomy::new(
+            CompilerFrontend::Edg,
+            BackendFamily::FrontendOnly,
+        )),
+        true,
+    )?;
+    let clang_fe = build_fe_cpp_spec(
+        "e-clang-fe",
+        "clang-fe",
+        Some(PipelineTaxonomy::new(
+            CompilerFrontend::Clang,
+            BackendFamily::FrontendOnly,
+        )),
+        false,
+    )?;
+    let untaxed_fe = build_fe_cpp_spec("f-untaxed-fe", "untaxed-fe", None, true)?;
+
+    let t_exec = BenchmarkTest::new(TestName::try_new("t1_exec")?)
+        .with_source(LanguageId::cpp(), PathBuf::from("/src/exec.cpp"))
+        .with_skipped_compiler(CompilerId::try_new("b-edg-gcc")?)
+        .with_expectation(OutputExpectation {
+            exit_code: ExitStatusCode::SUCCESS,
+            stdout: StdoutMatcher::NormalizedTrimmed("ok".to_string()),
+        });
+    let t_obj = BenchmarkTest::new(TestName::try_new("t2_obj")?)
+        .with_kind(TestKind::ObjectCompileOnly)
+        .with_source(LanguageId::cpp(), PathBuf::from("/src/tu.cpp"));
+    let t_fe = BenchmarkTest::new(TestName::try_new("t3_fe")?)
+        .with_kind(TestKind::FrontendSyntaxOnly)
+        .with_source(LanguageId::cpp(), PathBuf::from("/src/fe.cpp"));
+    let t_untaxed = BenchmarkTest::new(TestName::try_new("t4_untaxed_fe")?)
+        .with_kind(TestKind::FrontendSyntaxOnly)
+        .with_source(LanguageId::cpp(), PathBuf::from("/src/fe.cpp"))
+        .with_skipped_compiler(CompilerId::try_new("d-edg-fe")?)
+        .with_skipped_compiler(CompilerId::try_new("e-clang-fe")?);
+
+    Ok(BenchmarkSuite::new(SuiteName::try_new("FactorialSuite")?)
+        .with_test(t_exec)
+        .with_test(t_obj)
+        .with_test(t_fe)
+        .with_test(t_untaxed)
+        .with_compiler(edg_llvm)
+        .with_compiler(edg_gcc)
+        .with_compiler(clangxx)
+        .with_compiler(edg_fe)
+        .with_compiler(clang_fe)
+        .with_compiler(untaxed_fe))
+}
+
+/// Constructs a C++ [`ExecutionMode::FrontendOnly`] [`CompilerSpec`] for factorial tests.
+///
+/// # Arguments
+///
+/// * `id` - Compiler identifier.
+/// * `bin` - Binary lookup name.
+/// * `tax` - Optional [`PipelineTaxonomy`].
+/// * `timing` - Whether to attach `--timing`.
+///
+/// # Returns
+///
+/// Returns the configured [`CompilerSpec`].
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidIdentifier`] if identifier construction fails.
+fn build_fe_cpp_spec(
+    id: &str,
+    bin: &str,
+    tax: Option<PipelineTaxonomy>,
+    timing: bool,
+) -> Result<CompilerSpec> {
+    let mut spec = CompilerSpec {
+        id: CompilerId::try_new(id)?,
+        name: CompilerDisplayName::try_new(id)?,
+        language: LanguageId::cpp(),
+        binaries: vec![BinaryName::try_new(bin)?],
+        version_args: vec![CommandArg::try_new("--version")?],
+        version_match: None,
+        version_exclude: None,
+        version_strategy: compiler_benchmarks::VersionProbeStrategy::CliBanner,
+        source: None,
+        taxonomy: tax,
+        phase_timing_flag: None,
+        mode: ExecutionMode::FrontendOnly {
+            check_template: vec!["-fsyntax-only".to_string(), "{input}".to_string()],
+        },
+        profiles: BTreeMap::new(),
+    };
+    if timing {
+        spec = spec.with_phase_timing_flag(CommandArg::try_new("--timing")?);
+    }
+    Ok(spec)
+}
+
+/// Tests factorial `(Frontend × Backend)` rankings across `Executable`, `ObjectCompileOnly`
+/// (isolating codegen baselines from `FrontendOnly`), `FrontendSyntaxOnly`, `skip_compilers`, and Markdown/CSV tables.
+#[test]
+fn factorial_rankings_object_compile_only_frontend_syntax_only_and_skip_compilers() -> Result<()> {
+    let linux = PlatformInfo::from_os_and_arch("linux", "x86_64");
+    let fs = InMemoryFileSystem::new();
+    let mut probe = MockSystemProbe::new();
+    let suite = build_factorial_ranking_suite(&mut probe)?;
+
+    for idx in 1..=2 {
+        fs.write_bytes(
+            &PathBuf::from(format!("/virtual-tmp/work-{idx}/t1_exec")),
+            &[0_u8; 2048],
+        )?;
+    }
+    for idx in 3..=5 {
+        fs.write_bytes(
+            &PathBuf::from(format!("/virtual-tmp/work-{idx}/t2_obj.o")),
+            &[0_u8; 1024],
+        )?;
+    }
+
+    let runner = MockProcessRunner::new();
+    let fe_be_stderr = concat!(
+        "Front end time                      0.05 (CPU)       0.06 (elapsed)\n",
+        "Back end time                       0.08 (CPU)       0.09 (elapsed)\n",
+    );
+    let fe_only_stderr = "Front end time                      0.03 (CPU)       0.04 (elapsed)\n";
+
+    for (stderr, c_s, e_s) in [(fe_be_stderr, 0.08, 0.01), ("", 0.04, 0.02)] {
+        runner.push_captured(Ok(CommandOutput {
+            exit_code: Some(ExitStatusCode::SUCCESS),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+        }));
+        runner.push_timed(Ok(TimedRunSample {
+            exit_code: Some(ExitStatusCode::SUCCESS),
+            wall_time: DurationSeconds::try_new(c_s)?,
+            user_time: DurationSeconds::ZERO,
+            system_time: DurationSeconds::ZERO,
+            peak_rss: Some(ByteSize::new(4096)),
+        }));
+        runner.push_captured(Ok(CommandOutput {
+            exit_code: Some(ExitStatusCode::SUCCESS),
+            stdout: "ok\n".to_string(),
+            stderr: String::new(),
+        }));
+        runner.push_timed(Ok(TimedRunSample {
+            exit_code: Some(ExitStatusCode::SUCCESS),
+            wall_time: DurationSeconds::try_new(e_s)?,
+            user_time: DurationSeconds::ZERO,
+            system_time: DurationSeconds::ZERO,
+            peak_rss: Some(ByteSize::new(2048)),
+        }));
+    }
+
+    for (stderr, c_s) in [
+        (fe_be_stderr, 0.09),
+        ("", 0.07),
+        ("", 0.05),
+        (fe_only_stderr, 0.01),
+        ("", 0.02),
+        (fe_only_stderr, 0.12),
+        (fe_only_stderr, 0.012),
+        ("", 0.018),
+        (fe_only_stderr, 0.014),
+        (fe_only_stderr, 0.011),
+    ] {
+        runner.push_captured(Ok(CommandOutput {
+            exit_code: Some(ExitStatusCode::SUCCESS),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+        }));
+        runner.push_timed(Ok(TimedRunSample {
+            exit_code: Some(ExitStatusCode::SUCCESS),
+            wall_time: DurationSeconds::try_new(c_s)?,
+            user_time: DurationSeconds::ZERO,
+            system_time: DurationSeconds::ZERO,
+            peak_rss: Some(ByteSize::new(6144)),
+        }));
+    }
+
+    let mut cfg = RunConfig::default()
+        .with_backend(BackendSelection::NativeOnly)
+        .with_verification(VerificationPolicy::VerifyOutput)
+        .with_scope(RunScope::FullBenchmark);
+    cfg.warmup_runs = WarmupCount::ZERO;
+    cfg.min_runs = RunCount::try_new(1)?;
+    cfg.max_runs = Some(RunCount::try_new(1)?);
+    cfg.min_time = DurationSeconds::ZERO;
+
+    let report = BenchmarkHarness::with_dependencies(
+        cfg,
+        CompilerCatalog::empty(),
+        &fs,
+        &runner,
+        &probe,
+        linux,
+    )
+    .run(&suite)?;
+    assert_factorial_report_invariants(&report)
+}
+
+/// Verifies group counts, codegen-vs-frontend baseline isolation, and rendered outputs on `report`.
+///
+/// # Arguments
+///
+/// * `report` - Executed factorial [`compiler_benchmarks::report::BenchmarkReport`].
+///
+/// # Errors
+///
+/// Returns [`Error::ConfigValidation`] or serialization errors if any invariant fails.
+fn assert_factorial_report_invariants(
+    report: &compiler_benchmarks::report::BenchmarkReport,
+) -> Result<()> {
+    check(report.tests.len() == 4, "4 test groups executed")?;
+    let g_exec = report
+        .tests
+        .first()
+        .ok_or_else(|| Error::ConfigValidation {
+            message: "missing t1_exec".to_string(),
+        })?;
+    let g_obj = report.tests.get(1).ok_or_else(|| Error::ConfigValidation {
+        message: "missing t2_obj".to_string(),
+    })?;
+    let g_fe = report.tests.get(2).ok_or_else(|| Error::ConfigValidation {
+        message: "missing t3_fe".to_string(),
+    })?;
+    check(
+        g_exec.records.len() == 2 && g_obj.records.len() == 6 && g_fe.records.len() == 3,
+        "skip_compilers and supports_test_kind filter records accurately",
+    )?;
+
+    let obj_fe_rec = g_obj
+        .records
+        .iter()
+        .find(|r| r.compiler_id.as_str() == "d-edg-fe")
+        .ok_or_else(|| Error::ConfigValidation {
+            message: "missing d-edg-fe in t2_obj".to_string(),
+        })?;
+    let obj_aot_rec = g_obj
+        .records
+        .iter()
+        .find(|r| r.compiler_id.as_str() == "c-clangxx")
+        .ok_or_else(|| Error::ConfigValidation {
+            message: "missing c-clangxx in t2_obj".to_string(),
+        })?;
+    check(
+        obj_fe_rec.relative_compile_overall.is_none()
+            && obj_fe_rec.relative_compile_within_frontend.is_none()
+            && obj_fe_rec.relative_compile_within_optimizer.is_some()
+            && obj_aot_rec
+                .relative_compile_overall
+                .is_some_and(|r| (r.ratio.get() - 1.0).abs() < 1e-9),
+        "ObjectCompileOnly isolates codegen baselines from FrontendOnly syntax checks",
+    )?;
+
+    let md = report.render(ReportFormat::Markdown)?;
+    let csv = report.render(ReportFormat::Csv)?;
+    let json = report.render(ReportFormat::Json)?;
+    check(
+        md.contains("6.00 KiB")
+            && md.contains("Rel Compile (Same FE)")
+            && csv.contains("object_compile_only")
+            && csv.contains("frontend_syntax_only")
+            && json.contains("\"edg_phase_breakdown\""),
+        "Markdown compile-RSS fallback, CSV test_kind, and JSON phase breakdown rendered",
+    )
 }

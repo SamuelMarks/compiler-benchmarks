@@ -20,13 +20,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::CompilerProbeReport;
 use crate::error::Result;
+use crate::model::{EdgPhaseBreakdown, PipelineTaxonomy};
 use crate::platform::PlatformInfo;
 use crate::stats::{PhaseStats, RelativeComparison};
 use crate::toolchain::CompilerSourceOrigin;
 use crate::types::{
     BackendSelection, ByteSize, CompilerDisplayName, CompilerId, CompilerOriginKind,
     DetectedVersion, DurationSeconds, LanguageId, OptimizationProfile, ReportFormat, RunScope,
-    SuiteName, TestName,
+    SuiteName, TestKind, TestName,
 };
 
 /// Current JSON report schema version (`1`).
@@ -63,6 +64,9 @@ pub struct InstalledCompilerSummary {
     /// Resolution tier provenance (`SystemPath`, `SiblingWip`, or `GithubRelease`).
     #[serde(default)]
     pub origin: CompilerSourceOrigin,
+    /// Optional `(Frontend, BackendFamily, OptimizerFamily)` pipeline taxonomy.
+    #[serde(default)]
+    pub taxonomy: Option<PipelineTaxonomy>,
 }
 
 /// Full lifecycle measurement record for one `(test_name, compiler_id)` pair.
@@ -79,24 +83,51 @@ pub struct CompilerBenchmarkRecord {
     pub compiler_origin: CompilerOriginKind,
     /// Source language compiled/executed.
     pub language: LanguageId,
+    /// Optional `(Frontend, BackendFamily, OptimizerFamily)` pipeline taxonomy.
+    #[serde(default)]
+    pub taxonomy: Option<PipelineTaxonomy>,
     /// Optimization profile applied.
     pub profile: OptimizationProfile,
     /// `true` when output correctness was verified and matched expectations.
     pub verified: bool,
-    /// Size of the compiled output artifact in bytes (`None` for direct interpreters).
+    /// Size of the compiled output artifact in bytes (`None` for direct interpreters and syntax-only frontends).
     pub artifact_size_bytes: Option<ByteSize>,
-    /// Compilation phase statistics (`None` in `VerifyOnly` mode or for direct interpreters).
+    /// Size of any generated `.int.c` / `.int.cpp` intermediate source in bytes (`TranspiledAheadOfTime`).
+    #[serde(default)]
+    pub intermediate_size_bytes: Option<ByteSize>,
+    /// End-to-end compilation phase statistics (`None` in `VerifyOnly` mode or for direct interpreters).
     pub compile_stats: Option<PhaseStats>,
-    /// Program execution phase statistics (`None` in `VerifyOnly` mode).
+    /// Stage-1 transpilation statistics (`cpfe --c-be` / `cpfe-cp`), when `TranspiledAheadOfTime`.
+    #[serde(default)]
+    pub stage1_compile_stats: Option<PhaseStats>,
+    /// Stage-2 downstream C/C++ compiler statistics (`clang` / `gcc`), when `TranspiledAheadOfTime`.
+    #[serde(default)]
+    pub stage2_compile_stats: Option<PhaseStats>,
+    /// Internal EDG `cpfe --timing` front-end vs. back-end CPU/wall split, when available.
+    #[serde(default)]
+    pub edg_phase_breakdown: Option<EdgPhaseBreakdown>,
+    /// Program execution phase statistics (`None` in `VerifyOnly` or compile/frontend-only modes).
     pub execution_stats: Option<PhaseStats>,
     /// Relative compile-time ratio compared to the fastest compiler in the same language.
     pub relative_compile_within_language: Option<RelativeComparison>,
     /// Relative compile-time ratio compared to the fastest compiler across all languages in the test.
     pub relative_compile_overall: Option<RelativeComparison>,
+    /// Relative compile-time ratio compared to the fastest pipeline sharing the same [`crate::types::CompilerFrontend`].
+    #[serde(default)]
+    pub relative_compile_within_frontend: Option<RelativeComparison>,
+    /// Relative compile-time ratio compared to the fastest pipeline sharing the same [`crate::types::OptimizerFamily`].
+    #[serde(default)]
+    pub relative_compile_within_optimizer: Option<RelativeComparison>,
     /// Relative execution-time ratio compared to the fastest compiler in the same language.
     pub relative_exec_within_language: Option<RelativeComparison>,
     /// Relative execution-time ratio compared to the fastest compiler across all languages in the test.
     pub relative_exec_overall: Option<RelativeComparison>,
+    /// Relative execution-time ratio compared to the fastest pipeline sharing the same [`crate::types::CompilerFrontend`].
+    #[serde(default)]
+    pub relative_exec_within_frontend: Option<RelativeComparison>,
+    /// Relative execution-time ratio compared to the fastest pipeline sharing the same [`crate::types::OptimizerFamily`].
+    #[serde(default)]
+    pub relative_exec_within_optimizer: Option<RelativeComparison>,
 }
 
 /// All compiler benchmark records grouped under a single logical [`TestName`].
@@ -104,6 +135,9 @@ pub struct CompilerBenchmarkRecord {
 pub struct TestReportGroup {
     /// Canonical cross-language test name (e.g., `"fibonacci"`).
     pub test_name: TestName,
+    /// Lifecycle kind executed for this test (`executable`, `object_compile_only`, `frontend_syntax_only`).
+    #[serde(default)]
+    pub test_kind: TestKind,
     /// Ordered benchmark records for each tested compiler.
     pub records: Vec<CompilerBenchmarkRecord>,
 }

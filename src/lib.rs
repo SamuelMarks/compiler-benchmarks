@@ -75,10 +75,14 @@ pub use crate::catalog::{CompilerCatalog, CompilerProbeReport, ExtensionRegistry
 pub use crate::config::{LoadedConfig, discover_benchmarks_dir, load_config};
 pub use crate::error::{Error, Result};
 pub use crate::model::{
-    BenchmarkSuite, BenchmarkTest, CompilerSpec, DiscoveredCompiler, ExecutionMode,
-    OutputExpectation, ProfileConfig, StdoutMatcher, VersionProbeStrategy,
+    BenchmarkSuite, BenchmarkTest, CompilePlan, CompilerSpec, DiscoveredCompiler,
+    EdgPhaseBreakdown, ExecutionMode, OutputExpectation, PipelineTaxonomy, ProfileConfig,
+    StdoutMatcher, VersionProbeStrategy, parse_edg_timing_stderr,
 };
-pub use crate::platform::{ArchKind, OsKind, PlatformInfo, select_release_archive_asset};
+pub use crate::platform::{
+    ArchKind, OsKind, PlatformInfo, select_flavored_release_archive_asset_by,
+    select_release_archive_asset,
+};
 pub use crate::report::release::{
     InventorySummaryDocument, InventorySummaryEntry, MultiPlatformBenchmarkReport,
     ReleaseAssetMetadata, SHA256SUMS_FILENAME, build_sha256_manifest,
@@ -92,16 +96,17 @@ pub use crate::runner::{BenchmarkHarness, RunConfig};
 pub use crate::scaffold::{ScaffoldReport, scaffold_suite};
 pub use crate::stats::{BackendUsed, MetricSummary, PhaseStats, RelativeComparison};
 pub use crate::toolchain::{
-    CompanionLayout, CompilerSourceOrigin, DiscoveryConfig, MaintainedSourceSpec, ReleaseStability,
-    ResolvedToolchain, ResolverContext,
+    CompanionCheckContext, CompanionLayout, CompilerSourceOrigin, DiscoveryConfig,
+    MaintainedSourceSpec, ReleaseStability, ResolvedToolchain, ResolverContext,
 };
 pub use crate::types::{
-    ArchiveFormat, BackendSelection, BinaryName, ByteSize, CacheRefreshPolicy, ChecksumPolicy,
-    CommandArg, CompilerDisplayName, CompilerId, CompilerOriginKind, DetectedVersion, DownloadUrl,
-    DurationSeconds, EnvVarName, EnvVarValue, ExitStatusCode, GitCommitShort, GitWorktreeState,
-    GithubOwner, GithubRepoName, GithubRepoSlug, HardwareCounter, LanguageId, NetworkPolicy,
-    OptimizationProfile, OverwritePolicy, ReleaseAssetName, ReleaseTag, ReleaseTagKind,
-    ReportFormat, ResolutionPolicy, RunCount, RunScope, SampleCount, Sha256Digest, SiblingDirName,
-    SpeedupRatio, SuiteName, TargetBuildProfilePreference, TestName, VerificationPolicy,
-    WarmupCount,
+    ArchiveFormat, BackendFamily, BackendSelection, BinaryName, ByteSize, CacheRefreshPolicy,
+    ChecksumPolicy, CommandArg, CompilerDisplayName, CompilerFrontend, CompilerId,
+    CompilerOriginKind, DetectedVersion, DownloadUrl, DurationSeconds, EnvVarName, EnvVarValue,
+    ExitStatusCode, GitCommitShort, GitWorktreeState, GithubOwner, GithubRepoName, GithubRepoSlug,
+    HardwareCounter, LanguageId, NetworkPolicy, OptimizationProfile, OptimizerFamily,
+    OverwritePolicy, ReleaseAssetName, ReleaseAssetPrefix, ReleaseTag, ReleaseTagKind,
+    ReportFormat, ResolutionPolicy, RunCount, RunScope, SampleCount, Sha256Digest,
+    SiblingBuildSystem, SiblingDirName, SpeedupRatio, SuiteName, TargetBuildProfilePreference,
+    TestKind, TestName, TranspileStage, VerificationPolicy, WarmupCount,
 };

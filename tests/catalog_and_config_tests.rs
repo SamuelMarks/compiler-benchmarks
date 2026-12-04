@@ -1,7 +1,7 @@
 //! Comprehensive unit tests for [`compiler_benchmarks::catalog`] and
 //! [`compiler_benchmarks::config`] maintaining 100% doc, region, function, line, and branch coverage.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use compiler_benchmarks::catalog::{CompilerCatalog, ExtensionRegistry, ProbeOutcome};
@@ -9,13 +9,21 @@ use compiler_benchmarks::config::{
     ManifestDocument, SuiteManifestSection, TestManifestEntry, discover_benchmarks_dir, load_config,
 };
 use compiler_benchmarks::io::{FileSystem, InMemoryFileSystem};
-use compiler_benchmarks::model::{CompilerSpec, StdoutMatcher, VersionProbeStrategy};
+use compiler_benchmarks::model::{
+    CompilerSpec, ExecutionMode, StdoutMatcher, VersionProbeStrategy,
+};
 use compiler_benchmarks::platform::PlatformInfo;
 use compiler_benchmarks::process::MockSystemProbe;
-use compiler_benchmarks::toolchain::{CompanionLayout, MaintainedSourceSpec};
+use compiler_benchmarks::toolchain::http::{
+    MapEnvLookup, MockArchiveExtractor, MockReleaseHttpClient,
+};
+use compiler_benchmarks::toolchain::{
+    CompanionLayout, DiscoveryConfig, MaintainedSourceSpec, ResolverContext,
+};
 use compiler_benchmarks::types::{
-    BinaryName, ChecksumPolicy, CompilerDisplayName, CompilerId, ExitStatusCode, GithubRepoSlug,
-    LanguageId, NetworkPolicy, OptimizationProfile, ResolutionPolicy, SiblingDirName,
+    BinaryName, ChecksumPolicy, CommandArg, CompilerDisplayName, CompilerId, ExitStatusCode,
+    GithubRepoSlug, LanguageId, NetworkPolicy, OptimizationProfile, ResolutionPolicy,
+    SiblingDirName, TestKind, TestName,
 };
 use compiler_benchmarks::{Error, Result};
 
@@ -39,7 +47,7 @@ fn check(cond: bool, msg: &str) -> Result<()> {
     }
 }
 
-/// Verifies that the built-in catalog contains ONLY R, OCaml, and COBOL, and tests extension mapping.
+/// Verifies that the built-in catalog contains R, OCaml, COBOL, C, and C++, and tests extension mapping.
 #[test]
 fn builtin_catalog_languages_and_extension_registry() -> Result<()> {
     let ext_reg = ExtensionRegistry::default();
@@ -54,6 +62,16 @@ fn builtin_catalog_languages_and_extension_registry() -> Result<()> {
     check(
         ext_reg.language_for_path(Path::new("fib.cob")) == Some(LanguageId::cobol()),
         ".cob -> cobol",
+    )?;
+    check(
+        ext_reg.language_for_path(Path::new("fib.c")) == Some(LanguageId::c()),
+        ".c -> c",
+    )?;
+    check(
+        ext_reg.language_for_path(Path::new("fib.cpp")) == Some(LanguageId::cpp())
+            && ext_reg.language_for_path(Path::new("fib.cc")) == Some(LanguageId::cpp())
+            && ext_reg.language_for_path(Path::new("fib.cxx")) == Some(LanguageId::cpp()),
+        ".cpp/.cc/.cxx -> cpp",
     )?;
     check(
         ext_reg.language_for_path(Path::new("README")).is_none(),
@@ -84,15 +102,21 @@ fn builtin_catalog_languages_and_extension_registry() -> Result<()> {
 
     let catalog = CompilerCatalog::default();
     let specs: Vec<_> = catalog.specs().collect();
-    check(specs.len() == 15, "15 built-in compilers")?;
+    check(specs.len() == 35, "35 built-in compilers")?;
 
     let languages: BTreeSet<_> = specs.iter().map(|s| s.language.clone()).collect();
-    let expected_langs: BTreeSet<_> = [LanguageId::r(), LanguageId::ocaml(), LanguageId::cobol()]
-        .into_iter()
-        .collect();
+    let expected_langs: BTreeSet<_> = [
+        LanguageId::r(),
+        LanguageId::ocaml(),
+        LanguageId::cobol(),
+        LanguageId::c(),
+        LanguageId::cpp(),
+    ]
+    .into_iter()
+    .collect();
     check(
         languages == expected_langs,
-        "built-in catalog strictly contains R, OCaml, and COBOL",
+        "built-in catalog contains R, OCaml, COBOL, C, and C++",
     )?;
 
     // Also test custom_bytecode_vm registration & profiles
@@ -142,7 +166,7 @@ fn compiler_catalog_probing_and_rscript_disambiguation() -> Result<()> {
     probe.register_binary("gcobol", PathBuf::from("/usr/bin/gcobol"), "   \n  ");
 
     let reports = catalog.probe_all(&probe, &linux);
-    check(reports.len() == 15, "15 reports")?;
+    check(reports.len() == 35, "35 reports")?;
     let installed = catalog.discover_installed(&probe, &linux);
     let installed_ids: Vec<_> = installed.iter().map(|c| c.spec.id.as_str()).collect();
     check(
@@ -203,7 +227,7 @@ fn directory_discovery_test_centric_and_language_centric() -> Result<()> {
     let discovered = discover_benchmarks_dir(&fs, &root, &ext)?;
     check(discovered.len() == 2, "discovered fibonacci and collatz")?;
     let fib = discovered
-        .get(&compiler_benchmarks::types::TestName::try_new("fibonacci")?)
+        .get(&TestName::try_new("fibonacci")?)
         .ok_or_else(|| Error::ConfigValidation {
             message: "missing fibonacci".to_string(),
         })?;
@@ -520,5 +544,239 @@ build_from_source = true
         )?;
     }
 
+    Ok(())
+}
+
+/// Tests `version_exclude` Apple Clang disambiguation and `SystemPath` downstream compiler resolution.
+#[test]
+fn c_cpp_version_exclude_and_system_downstream_resolution() -> Result<()> {
+    let mac = PlatformInfo::from_os_and_arch("macos", "aarch64");
+    let builtin_cat = CompilerCatalog::with_builtins();
+
+    let mut gcc_probe = MockSystemProbe::new();
+    gcc_probe.register_binary(
+        "gcc",
+        PathBuf::from("/usr/bin/gcc"),
+        "Apple clang version 17.0.0 (clang-1700.0.13.3)",
+    );
+    let apple_only = builtin_cat.probe_all(&gcc_probe, &mac);
+    let gcc_missing = apple_only
+        .iter()
+        .find(|r| r.spec.id.as_str() == "gcc")
+        .ok_or_else(|| Error::ConfigValidation {
+            message: "missing gcc report".to_string(),
+        })?;
+    check(
+        matches!(
+            &gcc_missing.outcome,
+            ProbeOutcome::Missing { reason } if reason.contains("excluded pattern 'clang'")
+        ),
+        "Apple clang /usr/bin/gcc rejected by version_exclude",
+    )?;
+
+    gcc_probe.register_binary(
+        "gcc-15",
+        PathBuf::from("/opt/homebrew/bin/gcc-15"),
+        "gcc-15 (Homebrew GCC 15.1.0) 15.1.0",
+    );
+    let with_gnu = builtin_cat.discover_installed(&gcc_probe, &mac);
+    check(
+        with_gnu.iter().any(|c| {
+            c.spec.id.as_str() == "gcc" && c.executable == Path::new("/opt/homebrew/bin/gcc-15")
+        }),
+        "real GNU gcc-15 accepted",
+    )?;
+
+    let mut custom_cat = CompilerCatalog::empty();
+    let trans_gcc_spec = CompilerSpec {
+        id: CompilerId::try_new("custom-trans-gcc")?,
+        name: CompilerDisplayName::try_new("Custom Transpiled GCC")?,
+        language: LanguageId::c(),
+        binaries: vec![BinaryName::try_new("my-cpfe")?],
+        version_args: vec![CommandArg::try_new("--version")?],
+        version_match: None,
+        version_exclude: None,
+        version_strategy: VersionProbeStrategy::CliBanner,
+        source: None,
+        taxonomy: None,
+        phase_timing_flag: None,
+        mode: ExecutionMode::TranspiledAheadOfTime {
+            stage1_template: vec!["{input}".to_string(), "{intermediate}".to_string()],
+            intermediate_extension: "int.c".to_string(),
+            downstream_binaries: vec![
+                BinaryName::try_new("gcc-16")?,
+                BinaryName::try_new("gcc-15")?,
+                BinaryName::try_new("gcc")?,
+            ],
+            downstream_version_exclude: Some("clang".to_string()),
+            stage2_compile_template: vec!["{intermediate}".to_string(), "{output}".to_string()],
+            stage2_object_template: None,
+            run_template: Vec::new(),
+        },
+        profiles: BTreeMap::new(),
+    };
+    let trans_clang_spec = CompilerSpec {
+        id: CompilerId::try_new("custom-trans-clang")?,
+        name: CompilerDisplayName::try_new("Custom Transpiled Clang")?,
+        mode: ExecutionMode::TranspiledAheadOfTime {
+            stage1_template: vec!["{input}".to_string(), "{intermediate}".to_string()],
+            intermediate_extension: "int.c".to_string(),
+            downstream_binaries: vec![BinaryName::try_new("clang")?],
+            downstream_version_exclude: None,
+            stage2_compile_template: vec!["{intermediate}".to_string(), "{output}".to_string()],
+            stage2_object_template: None,
+            run_template: Vec::new(),
+        },
+        ..trans_gcc_spec.clone()
+    };
+    custom_cat.register(trans_gcc_spec);
+    custom_cat.register(trans_clang_spec);
+
+    let mut ds_probe = MockSystemProbe::new();
+    ds_probe.register_binary("my-cpfe", PathBuf::from("/usr/bin/my-cpfe"), "cpfe 6.7");
+    ds_probe.register_broken_binary("gcc-15", PathBuf::from("/opt/bin/gcc-15"), "broken");
+    ds_probe.register_binary("gcc", PathBuf::from("/usr/bin/gcc"), "Apple clang 17.0");
+    check(
+        custom_cat.probe_all(&ds_probe, &mac).iter().all(
+            |r| matches!(&r.outcome, ProbeOutcome::Missing { reason } if reason.contains("missing downstream compiler")),
+        ),
+        "all downstream candidates rejected yields Missing",
+    )?;
+
+    ds_probe.register_binary("gcc-16", PathBuf::from("/opt/bin/gcc-16"), "gcc-16 16.0.0");
+    ds_probe.register_binary("clang", PathBuf::from("/usr/bin/clang"), "Apple clang 17.0");
+    let ds_hit = custom_cat.discover_installed(&ds_probe, &mac);
+    check(
+        ds_hit.len() == 2 && ds_hit.iter().all(|d| d.downstream_executable.is_some()),
+        "both excluded-checked and non-excluded downstream compilers resolved",
+    )?;
+    Ok(())
+}
+
+/// Tests `verify_resolved_toolchain` downstream resolution and `[tests.<name>]` `kind` / `skip_compilers` merging.
+#[test]
+fn maintained_edg_downstream_resolution_and_manifest_test_kinds() -> Result<()> {
+    let mac = PlatformInfo::from_os_and_arch("macos", "aarch64");
+    let builtin_cat = CompilerCatalog::with_builtins();
+    let fs = InMemoryFileSystem::new();
+    let cpfe_bin = PathBuf::from("/sib/edgcpp-compiler/build/bin/cpfe");
+    fs.write_bytes(
+        Path::new("/sib/edgcpp-compiler/CMakeLists.txt"),
+        b"project(edgcpp)\n",
+    )?;
+    fs.write_bytes(&cpfe_bin, b"elf")?;
+
+    let mut maint_probe = MockSystemProbe::new();
+    maint_probe.register_binary("cpfe", cpfe_bin.clone(), "edg 6.7");
+    maint_probe.register_probe_with_args(
+        cpfe_bin,
+        vec![CommandArg::try_new("--dump_configuration")?],
+        Ok("#define BACK_END_IS_C_GEN_BE 1\n".to_string()),
+    );
+    let env = MapEnvLookup::new();
+    let http = MockReleaseHttpClient::new(&fs);
+    let extractor = MockArchiveExtractor::new(&fs);
+    let disc_cfg = DiscoveryConfig {
+        sibling_roots: vec![PathBuf::from("/sib")],
+        cache_dir: Some(PathBuf::from("/cache")),
+        resolution_policy: ResolutionPolicy::SiblingOnly,
+        network_policy: NetworkPolicy::OfflineCacheOnly,
+        cache_refresh: compiler_benchmarks::CacheRefreshPolicy::UseCached,
+        checksum_policy: ChecksumPolicy::VerifyWhenPublished,
+        profile_preference: compiler_benchmarks::TargetBuildProfilePreference::ReleasePreferred,
+    };
+    let ctx_miss = ResolverContext {
+        fs: &fs,
+        probe: &maint_probe,
+        env: &env,
+        http: &http,
+        extractor: &extractor,
+        platform: &mac,
+        discovery: &disc_cfg,
+    };
+    let edg_c_miss =
+        builtin_cat.probe_filtered_with_resolver(&ctx_miss, |s| s.id.as_str() == "edg-c-clang");
+    check(
+        edg_c_miss.first().is_some_and(|r| {
+            matches!(&r.outcome, ProbeOutcome::Missing { reason } if reason.contains("missing downstream compiler"))
+        }),
+        "verify_resolved_toolchain fails when downstream clang is missing",
+    )?;
+
+    maint_probe.register_binary("clang", PathBuf::from("/usr/bin/clang"), "clang 19.1");
+    let ctx_hit = ResolverContext {
+        fs: &fs,
+        probe: &maint_probe,
+        env: &env,
+        http: &http,
+        extractor: &extractor,
+        platform: &mac,
+        discovery: &disc_cfg,
+    };
+    let edg_c_hit =
+        builtin_cat.discover_filtered_with_resolver(&ctx_hit, |s| s.id.as_str() == "edg-c-clang");
+    check(
+        edg_c_hit.first().is_some_and(|d| {
+            d.downstream_executable.as_deref() == Some(Path::new("/usr/bin/clang"))
+        }),
+        "verify_resolved_toolchain succeeds when downstream clang is present",
+    )?;
+    Ok(())
+}
+
+/// Tests `bench.toml` `[tests.<name>]` merging across `Executable`, `ObjectCompileOnly`, `FrontendSyntaxOnly`, and `skip_compilers`.
+#[test]
+fn manifest_test_kinds_and_skip_compilers_merging() -> Result<()> {
+    let fs = InMemoryFileSystem::new();
+
+    fs.write_bytes(
+        Path::new("/edg_suite/bench.toml"),
+        br#"[suite]
+name = "edg-factorial"
+benchmarks_dir = "/none"
+
+[tests.coro_exec]
+kind = "executable"
+sources = { cpp = "coro.cpp" }
+skip_compilers = ["edgxx-c-clang", "edgxx-c-gcc"]
+
+[tests.tu_obj]
+kind = "object_compile_only"
+sources = { c = "tu.c" }
+
+[tests.fe_only]
+kind = "frontend_syntax_only"
+sources = { cpp = "fe.cpp" }
+"#,
+    )?;
+    let edg_loaded = load_config(&fs, Path::new("/edg_suite/bench.toml"))?;
+    let coro_t = edg_loaded
+        .suite
+        .tests
+        .get(&TestName::try_new("coro_exec")?)
+        .ok_or_else(|| Error::ConfigValidation {
+            message: "missing coro_exec".to_string(),
+        })?;
+    let obj_t = edg_loaded
+        .suite
+        .tests
+        .get(&TestName::try_new("tu_obj")?)
+        .ok_or_else(|| Error::ConfigValidation {
+            message: "missing tu_obj".to_string(),
+        })?;
+    let fe_t = edg_loaded
+        .suite
+        .tests
+        .get(&TestName::try_new("fe_only")?)
+        .ok_or_else(|| Error::ConfigValidation {
+            message: "missing fe_only".to_string(),
+        })?;
+    check(
+        coro_t.kind == TestKind::Executable
+            && coro_t.skip_compilers.len() == 2
+            && obj_t.kind == TestKind::ObjectCompileOnly
+            && fe_t.kind == TestKind::FrontendSyntaxOnly,
+        "manifest TestKind and skip_compilers merged cleanly",
+    )?;
     Ok(())
 }

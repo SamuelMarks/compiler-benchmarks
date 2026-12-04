@@ -68,6 +68,14 @@ pub fn render_report(report: &BenchmarkReport) -> String {
             append_record_row(&mut out, rec);
         }
         let _ = writeln!(out);
+
+        if group.records.iter().any(|r| {
+            r.taxonomy.is_some()
+                || r.stage1_compile_stats.is_some()
+                || r.edg_phase_breakdown.is_some()
+        }) {
+            append_pipeline_breakdown_table(&mut out, &group.records);
+        }
     }
 
     out
@@ -97,6 +105,11 @@ fn append_record_row(out: &mut String, rec: &CompilerBenchmarkRecord) {
         .execution_stats
         .as_ref()
         .and_then(|s| s.peak_rss_bytes.as_ref())
+        .or_else(|| {
+            rec.compile_stats
+                .as_ref()
+                .and_then(|s| s.peak_rss_bytes.as_ref())
+        })
         .map_or_else(
             || "—".to_string(),
             |m| format_bytes(ByteSize::new(m.mean.round() as u64)),
@@ -123,6 +136,88 @@ fn append_record_row(out: &mut String, rec: &CompilerBenchmarkRecord) {
         rel_lang,
         rel_all
     );
+}
+
+/// Appends a `(Frontend × Backend)` factorial speedup and phase-breakdown sub-table for `records`.
+///
+/// # Arguments
+///
+/// * `out` - Destination Markdown buffer.
+/// * `records` - Benchmark records for a test group containing pipeline taxonomy or EDG phase telemetry.
+fn append_pipeline_breakdown_table(out: &mut String, records: &[CompilerBenchmarkRecord]) {
+    let _ = writeln!(out, "### Pipeline Factorial & Phase Breakdown\n");
+    let _ = writeln!(
+        out,
+        "| Pipeline | Frontend | Backend | FE CPU | BE CPU | Stage 1 | `.int.*` Size | Stage 2 | Rel Compile (Same FE) | Rel Compile (Same Opt) | Rel Exec (Same FE) | Rel Exec (Same Opt) |"
+    );
+    let _ = writeln!(
+        out,
+        "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    );
+
+    for rec in records {
+        let (fe_col, be_col) = rec.taxonomy.map_or_else(
+            || ("—".to_string(), "—".to_string()),
+            |tax| {
+                (
+                    format!("`{}`", tax.frontend),
+                    format!("`{}`", tax.backend_family),
+                )
+            },
+        );
+        let fe_cpu = rec
+            .edg_phase_breakdown
+            .map_or_else(|| "—".to_string(), |b| format_duration(b.fe_cpu_s));
+        let be_cpu = rec
+            .edg_phase_breakdown
+            .and_then(|b| b.be_cpu_s)
+            .map_or_else(|| "—".to_string(), format_duration);
+        let s1_cell = rec
+            .stage1_compile_stats
+            .as_ref()
+            .map_or_else(|| "—".to_string(), |s| format_mean_stddev(&s.wall_time_s));
+        let mid_size = rec
+            .intermediate_size_bytes
+            .map_or_else(|| "—".to_string(), format_bytes);
+        let s2_cell = rec
+            .stage2_compile_stats
+            .as_ref()
+            .map_or_else(|| "—".to_string(), |s| format_mean_stddev(&s.wall_time_s));
+        let compile_same_fe = rec
+            .relative_compile_within_frontend
+            .as_ref()
+            .map_or_else(|| "—".to_string(), format_speedup);
+        let compile_same_opt = rec
+            .relative_compile_within_optimizer
+            .as_ref()
+            .map_or_else(|| "—".to_string(), format_speedup);
+        let exec_same_fe = rec
+            .relative_exec_within_frontend
+            .as_ref()
+            .map_or_else(|| "—".to_string(), format_speedup);
+        let exec_same_opt = rec
+            .relative_exec_within_optimizer
+            .as_ref()
+            .map_or_else(|| "—".to_string(), format_speedup);
+
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            rec.compiler_id,
+            fe_col,
+            be_col,
+            fe_cpu,
+            be_cpu,
+            s1_cell,
+            mid_size,
+            s2_cell,
+            compile_same_fe,
+            compile_same_opt,
+            exec_same_fe,
+            exec_same_opt
+        );
+    }
+    let _ = writeln!(out);
 }
 
 /// Formats `mean ± stddev` (or `mean` when `stddev` is `None`) in human-readable time units.

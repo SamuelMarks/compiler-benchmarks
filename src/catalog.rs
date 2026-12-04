@@ -1,11 +1,14 @@
-//! Built-in compiler catalog (R, OCaml, and COBOL), extension mapping, and two-tier auto-discovery.
+//! Built-in compiler catalog (R, OCaml, COBOL, C, and C++), extension mapping, and two-tier auto-discovery.
 //!
-//! Ships out-of-the-box discovery definitions for **15 compilers** across R (`rook`,
+//! Ships out-of-the-box discovery definitions for **35 compiler pipelines** across R (`rook`,
 //! `rook-jit`, `gnu-r`, `gnu-r-bytecode`, `fastr`, `pqr`, `renjin`), OCaml (`olang`,
-//! `ocamlopt`, `ocamlc`), and COBOL (`coblang`, `gnucobol`, `gcobol`, `ibm-cobol`,
-//! `microfocus-cobol`), resolving maintained compilers (`rook`, `coblang`, `olang`)
-//! from `../<repo>` `WiP` builds first and falling back to GitHub latest tagged binary
-//! releases without ever compiling from source.
+//! `ocamlopt`, `ocamlc`), COBOL (`coblang`, `gnucobol`, `gcobol`, `ibm-cobol`,
+//! `microfocus-cobol`), C (`edg-llvm`, `edg-gcc`, `edg-c-clang`, `edg-c-gcc`, `clang`, `gcc`,
+//! `edg-fe-c`, `clang-fe-c`, `gcc-fe-c`), and C++ (`edgxx-llvm`, `edgxx-gcc`, `edgxx-c-clang`,
+//! `edgxx-c-gcc`, `edgxx-cp-clangxx`, `edgxx-cp-gxx`, `clangxx`, `gxx`, `edg-fe-cpp`,
+//! `clang-fe-cpp`, `gcc-fe-cpp`), resolving maintained compilers (`rook`, `coblang`, `olang`,
+//! `edgcpp-compiler-multibackend`) from sibling `WiP` builds first and falling back to GitHub
+//! latest tagged binary releases without ever compiling from source.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -13,7 +16,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    CompilerSpec, DiscoveredCompiler, ExecutionMode, ProfileConfig, VersionProbeStrategy,
+    CompilerSpec, DiscoveredCompiler, ExecutionMode, PipelineTaxonomy, ProfileConfig,
+    VersionProbeStrategy,
 };
 use crate::platform::PlatformInfo;
 use crate::process::SystemProbe;
@@ -22,8 +26,9 @@ use crate::toolchain::{
     ResolverContext, resolve_maintained_toolchain,
 };
 use crate::types::{
-    BinaryName, CommandArg, CompilerDisplayName, CompilerId, DetectedVersion, EnvVarName,
-    EnvVarValue, GithubRepoSlug, LanguageId, OptimizationProfile, SiblingDirName,
+    BackendFamily, BinaryName, CommandArg, CompilerDisplayName, CompilerFrontend, CompilerId,
+    DetectedVersion, EnvVarName, EnvVarValue, GithubRepoSlug, LanguageId, OptimizationProfile,
+    ReleaseAssetPrefix, SiblingBuildSystem, SiblingDirName,
 };
 
 /// Maps source file extensions (case-insensitive, without leading dot) to [`LanguageId`]s.
@@ -59,6 +64,10 @@ impl ExtensionRegistry {
         mappings.insert("cob".to_string(), LanguageId::cobol());
         mappings.insert("cbl".to_string(), LanguageId::cobol());
         mappings.insert("cobol".to_string(), LanguageId::cobol());
+        mappings.insert("c".to_string(), LanguageId::c());
+        mappings.insert("cpp".to_string(), LanguageId::cpp());
+        mappings.insert("cc".to_string(), LanguageId::cpp());
+        mappings.insert("cxx".to_string(), LanguageId::cpp());
         Self { mappings }
     }
 
@@ -113,12 +122,15 @@ impl ExtensionRegistry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ProbeOutcome {
-    /// Compiler (and any required VM runtime) was located and version-verified.
+    /// Compiler (and any required VM runtime or Stage-2 downstream compiler) was located and version-verified.
     Installed {
         /// Resolved executable path.
         executable: std::path::PathBuf,
         /// Optional resolved VM runtime executable path.
         runtime_executable: Option<std::path::PathBuf>,
+        /// Optional resolved Stage-2 downstream C/C++ compiler executable path (`TranspiledAheadOfTime`).
+        #[serde(default)]
+        downstream_executable: Option<std::path::PathBuf>,
         /// Detected single-line compiler version.
         version: DetectedVersion,
         /// Tier from which this compiler was resolved (`system_path`, `sibling_wip`, `github_release`).
@@ -159,6 +171,7 @@ impl CompilerProbeReport {
             ProbeOutcome::Installed {
                 executable,
                 runtime_executable,
+                downstream_executable,
                 version,
                 origin,
                 extra_compile_args,
@@ -167,6 +180,7 @@ impl CompilerProbeReport {
                 spec: self.spec,
                 executable,
                 runtime_executable,
+                downstream_executable,
                 version,
                 origin: *origin,
                 extra_compile_args,
@@ -208,11 +222,11 @@ impl CompilerCatalog {
         }
     }
 
-    /// Constructs a [`CompilerCatalog`] populated with all 15 built-in R, OCaml, and COBOL compilers.
+    /// Constructs a [`CompilerCatalog`] populated with all 35 built-in R, OCaml, COBOL, C, and C++ pipelines.
     ///
     /// # Returns
     ///
-    /// Returns the built-in catalog (`7` R, `3` OCaml, and `5` COBOL compiler definitions).
+    /// Returns the built-in catalog (`7` R, `3` OCaml, `5` COBOL, `9` C, and `11` C++ definitions).
     #[must_use]
     pub fn with_builtins() -> Self {
         let mut catalog = Self::empty();
@@ -223,6 +237,12 @@ impl CompilerCatalog {
             catalog.register(spec);
         }
         for spec in builtin_cobol_specs() {
+            catalog.register(spec);
+        }
+        for spec in builtin_c_specs() {
+            catalog.register(spec);
+        }
+        for spec in builtin_cpp_specs() {
             catalog.register(spec);
         }
         catalog
@@ -440,12 +460,23 @@ impl CompilerCatalog {
                 };
             }
         };
+        let downstream_executable =
+            match Self::resolve_downstream_compiler(spec, probe, &extra_dirs, platform) {
+                Ok(ds) => ds,
+                Err(reason) => {
+                    return CompilerProbeReport {
+                        spec: spec.clone(),
+                        outcome: ProbeOutcome::Missing { reason },
+                    };
+                }
+            };
 
         CompilerProbeReport {
             spec: spec.clone(),
             outcome: ProbeOutcome::Installed {
                 executable: resolved.executable,
                 runtime_executable,
+                downstream_executable,
                 version,
                 origin: Box::new(resolved.origin),
                 extra_compile_args: resolved.extra_compile_args,
@@ -497,12 +528,21 @@ impl CompilerCatalog {
                         continue;
                     }
                 };
+            let downstream_executable =
+                match Self::resolve_downstream_compiler(spec, probe, &extra_dirs, platform) {
+                    Ok(ds) => ds,
+                    Err(reason) => {
+                        last_reason = reason;
+                        continue;
+                    }
+                };
 
             return CompilerProbeReport {
                 spec: spec.clone(),
                 outcome: ProbeOutcome::Installed {
                     executable: exe_path,
                     runtime_executable,
+                    downstream_executable,
                     version,
                     origin: Box::new(CompilerSourceOrigin::SystemPath),
                     extra_compile_args: Vec::new(),
@@ -549,6 +589,15 @@ impl CompilerCatalog {
             if looks_like_unrecognized_flag {
                 return Ok(provenance_fallback.clone());
             }
+        }
+
+        if let Some(excluded_sub) = &spec.version_exclude
+            && version_matches_pattern(&raw_version, excluded_sub)
+        {
+            return Err(format!(
+                "binary '{}' version matched excluded pattern '{excluded_sub}'",
+                executable.display()
+            ));
         }
 
         if let Some(expected_sub) = &spec.version_match
@@ -601,7 +650,63 @@ impl CompilerCatalog {
                     )
                 })
             }
-            ExecutionMode::AheadOfTime { .. } | ExecutionMode::DirectInterpret { .. } => Ok(None),
+            ExecutionMode::AheadOfTime { .. }
+            | ExecutionMode::TranspiledAheadOfTime { .. }
+            | ExecutionMode::DirectInterpret { .. }
+            | ExecutionMode::FrontendOnly { .. } => Ok(None),
+        }
+    }
+
+    /// Resolves any required Stage-2 downstream C/C++ compiler (`clang`, `gcc`, `clang++`, `g++`)
+    /// for [`ExecutionMode::TranspiledAheadOfTime`].
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - Compiler specification.
+    /// * `probe` - System executable and version probe.
+    /// * `extra_dirs` - Standard search directories for the compiler's language.
+    /// * `platform` - Target platform descriptor.
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(Some(PathBuf))` for `TranspiledAheadOfTime`, `Ok(None)` for single-stage modes,
+    /// or `Err(reason)` if no non-excluded downstream binary is installed.
+    fn resolve_downstream_compiler(
+        spec: &CompilerSpec,
+        probe: &dyn SystemProbe,
+        extra_dirs: &[std::path::PathBuf],
+        platform: &PlatformInfo,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        match &spec.mode {
+            ExecutionMode::TranspiledAheadOfTime {
+                downstream_binaries,
+                downstream_version_exclude,
+                ..
+            } => {
+                for cand in downstream_binaries {
+                    let Some(exe) = probe.find_executable(cand, extra_dirs, platform) else {
+                        continue;
+                    };
+                    if let Some(excluded) = downstream_version_exclude {
+                        let Ok(ver_text) = probe.probe_version(&exe, &[CommandArg::version_flag()])
+                        else {
+                            continue;
+                        };
+                        if version_matches_pattern(&ver_text, excluded) {
+                            continue;
+                        }
+                    }
+                    return Ok(Some(exe));
+                }
+                Err(format!(
+                    "missing downstream compiler {:?} for '{}'",
+                    downstream_binaries, spec.id
+                ))
+            }
+            ExecutionMode::AheadOfTime { .. }
+            | ExecutionMode::BytecodeVm { .. }
+            | ExecutionMode::DirectInterpret { .. }
+            | ExecutionMode::FrontendOnly { .. } => Ok(None),
         }
     }
 }
@@ -703,8 +808,11 @@ fn rook_family_specs() -> Vec<CompilerSpec> {
         binaries: vec![BinaryName::from_static("rook")],
         version_args: static_args(&["--version"]),
         version_match: None,
+        version_exclude: None,
         version_strategy: VersionProbeStrategy::CliBannerWithProvenanceFallback,
         source: Some(rook_source.clone()),
+        taxonomy: None,
+        phase_timing_flag: None,
         mode: ExecutionMode::AheadOfTime {
             compile_template: vec![
                 "build".to_string(),
@@ -713,6 +821,7 @@ fn rook_family_specs() -> Vec<CompilerSpec> {
                 "{output}".to_string(),
                 "{profile_flags}".to_string(),
             ],
+            object_compile_template: None,
             run_template: vec!["{program_args}".to_string()],
         },
         profiles: rook_profiles.clone(),
@@ -725,8 +834,11 @@ fn rook_family_specs() -> Vec<CompilerSpec> {
         binaries: vec![BinaryName::from_static("rook")],
         version_args: static_args(&["--version"]),
         version_match: None,
+        version_exclude: None,
         version_strategy: VersionProbeStrategy::CliBannerWithProvenanceFallback,
         source: Some(rook_source),
+        taxonomy: None,
+        phase_timing_flag: None,
         mode: ExecutionMode::DirectInterpret {
             run_template: vec![
                 "run".to_string(),
@@ -755,8 +867,11 @@ fn gnu_r_family_specs() -> Vec<CompilerSpec> {
         binaries: vec![BinaryName::from_static("Rscript")],
         version_args: static_args(&["--version"]),
         version_match: Some("r scripting front-end|rscript (r)".to_string()),
+        version_exclude: None,
         version_strategy: VersionProbeStrategy::CliBanner,
         source: None,
+        taxonomy: None,
+        phase_timing_flag: None,
         mode: ExecutionMode::DirectInterpret {
             run_template: vec![
                 "--vanilla".to_string(),
@@ -774,8 +889,11 @@ fn gnu_r_family_specs() -> Vec<CompilerSpec> {
         binaries: vec![BinaryName::from_static("Rscript")],
         version_args: static_args(&["--version"]),
         version_match: Some("r scripting front-end|rscript (r)".to_string()),
+        version_exclude: None,
         version_strategy: VersionProbeStrategy::CliBanner,
         source: None,
+        taxonomy: None,
+        phase_timing_flag: None,
         mode: ExecutionMode::BytecodeVm {
             compile_template: vec![
                 "--vanilla".to_string(),
@@ -823,8 +941,11 @@ fn alternative_r_specs() -> Vec<CompilerSpec> {
         ],
         version_args: static_args(&["--version"]),
         version_match: Some("fastr".to_string()),
+        version_exclude: None,
         version_strategy: VersionProbeStrategy::CliBanner,
         source: None,
+        taxonomy: None,
+        phase_timing_flag: None,
         mode: ExecutionMode::DirectInterpret {
             run_template: vec![
                 "{profile_flags}".to_string(),
@@ -845,8 +966,11 @@ fn alternative_r_specs() -> Vec<CompilerSpec> {
         ],
         version_args: static_args(&["--version"]),
         version_match: Some("pqr".to_string()),
+        version_exclude: None,
         version_strategy: VersionProbeStrategy::CliBanner,
         source: None,
+        taxonomy: None,
+        phase_timing_flag: None,
         mode: ExecutionMode::DirectInterpret {
             run_template: vec![
                 "--vanilla".to_string(),
@@ -864,8 +988,11 @@ fn alternative_r_specs() -> Vec<CompilerSpec> {
         binaries: vec![BinaryName::from_static("renjin")],
         version_args: static_args(&["--version"]),
         version_match: None,
+        version_exclude: None,
         version_strategy: VersionProbeStrategy::CliBanner,
         source: None,
+        taxonomy: None,
+        phase_timing_flag: None,
         mode: ExecutionMode::DirectInterpret {
             run_template: vec![
                 "-f".to_string(),
@@ -892,12 +1019,15 @@ fn builtin_ocaml_specs() -> Vec<CompilerSpec> {
         binaries: vec![BinaryName::from_static("olang")],
         version_args: static_args(&["--version"]),
         version_match: None,
+        version_exclude: None,
         version_strategy: VersionProbeStrategy::CliBanner,
         source: Some(MaintainedSourceSpec::new(
             SiblingDirName::from_static("olang"),
             GithubRepoSlug::from_static("SamuelMarks", "olang"),
             CompanionLayout::OlangToolchainTree,
         )),
+        taxonomy: None,
+        phase_timing_flag: None,
         mode: ExecutionMode::AheadOfTime {
             compile_template: vec![
                 "{profile_flags}".to_string(),
@@ -905,6 +1035,7 @@ fn builtin_ocaml_specs() -> Vec<CompilerSpec> {
                 "-o".to_string(),
                 "{output}".to_string(),
             ],
+            object_compile_template: None,
             run_template: vec!["{program_args}".to_string()],
         },
         profiles: four_profiles(&["-g", "-O0"], &["-O1"], &["-O2"], &["-O3"]),
@@ -920,8 +1051,11 @@ fn builtin_ocaml_specs() -> Vec<CompilerSpec> {
         ],
         version_args: static_args(&["-version"]),
         version_match: None,
+        version_exclude: None,
         version_strategy: VersionProbeStrategy::CliBanner,
         source: None,
+        taxonomy: None,
+        phase_timing_flag: None,
         mode: ExecutionMode::AheadOfTime {
             compile_template: vec![
                 "{profile_flags}".to_string(),
@@ -929,6 +1063,7 @@ fn builtin_ocaml_specs() -> Vec<CompilerSpec> {
                 "-o".to_string(),
                 "{output}".to_string(),
             ],
+            object_compile_template: None,
             run_template: vec!["{program_args}".to_string()],
         },
         profiles: four_profiles(&["-g"], &[], &["-O2"], &["-O3"]),
@@ -954,8 +1089,11 @@ fn builtin_ocaml_specs() -> Vec<CompilerSpec> {
         ],
         version_args: static_args(&["-version"]),
         version_match: None,
+        version_exclude: None,
         version_strategy: VersionProbeStrategy::CliBanner,
         source: None,
+        taxonomy: None,
+        phase_timing_flag: None,
         mode: ExecutionMode::BytecodeVm {
             compile_template: vec![
                 "{profile_flags}".to_string(),
@@ -1024,6 +1162,7 @@ fn builtin_cobol_specs() -> Vec<CompilerSpec> {
             "-o".to_string(),
             "{output}".to_string(),
         ],
+        object_compile_template: None,
         run_template: vec!["{program_args}".to_string()],
     };
 
@@ -1034,12 +1173,15 @@ fn builtin_cobol_specs() -> Vec<CompilerSpec> {
         binaries: vec![BinaryName::from_static("coblang")],
         version_args: static_args(&["--version"]),
         version_match: None,
+        version_exclude: None,
         version_strategy: VersionProbeStrategy::CliBanner,
         source: Some(MaintainedSourceSpec::new(
             SiblingDirName::from_static("coblang"),
             GithubRepoSlug::from_static("SamuelMarks", "coblang"),
             CompanionLayout::CoblangRuntimeLib,
         )),
+        taxonomy: None,
+        phase_timing_flag: None,
         mode: aot_mode.clone(),
         profiles: four_profiles(
             &["-x", "-g", "-O0", "-debug"],
@@ -1124,9 +1266,892 @@ fn build_system_cobol_spec(
         binaries: vec![BinaryName::from_static(binary)],
         version_args: static_args(&[ver_flag]),
         version_match: None,
+        version_exclude: None,
         version_strategy: VersionProbeStrategy::CliBanner,
         source: None,
+        taxonomy: None,
+        phase_timing_flag: None,
         mode: aot_mode.clone(),
         profiles,
     }
+}
+
+/// Constructs matched optimization profiles (`-O0 -g`, `-O0`, `-O2`, `-O3`) shared across all C and C++ pipelines.
+///
+/// # Returns
+///
+/// Returns per-profile [`ProfileConfig`] map guaranteeing matched optimization tiers across frontends and backends.
+fn matched_c_cxx_profiles() -> BTreeMap<OptimizationProfile, ProfileConfig> {
+    let mut map = BTreeMap::new();
+    map.insert(
+        OptimizationProfile::Debug,
+        ProfileConfig::new(static_args(&["-O0", "-g"]), CommandArg::from_static("0")),
+    );
+    map.insert(
+        OptimizationProfile::Default,
+        ProfileConfig::new(static_args(&["-O0"]), CommandArg::from_static("0")),
+    );
+    map.insert(
+        OptimizationProfile::Release,
+        ProfileConfig::new(static_args(&["-O2"]), CommandArg::from_static("2")),
+    );
+    map.insert(
+        OptimizationProfile::MaxOpt,
+        ProfileConfig::new(static_args(&["-O3"]), CommandArg::from_static("3")),
+    );
+    map
+}
+
+/// Builds a [`MaintainedSourceSpec`] targeting `edgcpp-compiler-multibackend` (`SamuelMarks/edgcpp-compiler`).
+///
+/// # Arguments
+///
+/// * `layout` - Required EDG backend capability or companion layout.
+/// * `prefixes` - Ordered release archive flavor prefixes (e.g., `["edgcpp+llvm+gcc", "edgcpp+llvm"]`).
+///
+/// # Returns
+///
+/// Returns the configured [`MaintainedSourceSpec`].
+fn edg_maintained_source(
+    layout: CompanionLayout,
+    prefixes: &[&'static str],
+) -> MaintainedSourceSpec {
+    MaintainedSourceSpec::new(
+        SiblingDirName::from_static("edgcpp-compiler-multibackend"),
+        GithubRepoSlug::from_static("SamuelMarks", "edgcpp-compiler"),
+        layout,
+    )
+    .with_sibling_alias(SiblingDirName::from_static("edgcpp-compiler"))
+    .with_build_system(SiblingBuildSystem::EdgCmake)
+    .with_asset_prefixes(
+        prefixes
+            .iter()
+            .copied()
+            .map(ReleaseAssetPrefix::from_static)
+            .collect(),
+    )
+}
+
+/// Ordered candidate GNU C compiler executable names (preferring versioned Homebrew/Linux binaries ahead of bare `gcc`).
+///
+/// # Returns
+///
+/// Returns `Vec<BinaryName>` for GNU `gcc`.
+fn gnu_gcc_binaries() -> Vec<BinaryName> {
+    vec![
+        BinaryName::from_static("gcc-16"),
+        BinaryName::from_static("gcc-15"),
+        BinaryName::from_static("gcc-14"),
+        BinaryName::from_static("gcc-13"),
+        BinaryName::from_static("gcc"),
+    ]
+}
+
+/// Ordered candidate GNU C++ compiler executable names (preferring versioned Homebrew/Linux binaries ahead of bare `g++`).
+///
+/// # Returns
+///
+/// Returns `Vec<BinaryName>` for GNU `g++`.
+fn gnu_gxx_binaries() -> Vec<BinaryName> {
+    vec![
+        BinaryName::from_static("g++-16"),
+        BinaryName::from_static("g++-15"),
+        BinaryName::from_static("g++-14"),
+        BinaryName::from_static("g++-13"),
+        BinaryName::from_static("g++"),
+    ]
+}
+
+/// Converts a slice of static string literals into `Vec<String>` template tokens.
+///
+/// # Arguments
+///
+/// * `tokens` - Static command-template tokens.
+///
+/// # Returns
+///
+/// Returns `Vec<String>`.
+fn tpl_vec(tokens: &[&'static str]) -> Vec<String> {
+    tokens.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Constructs all 9 built-in ISO C `(Frontend × Backend)` pipeline specifications.
+///
+/// # Returns
+///
+/// Returns built-in C [`CompilerSpec`] definitions (`edg-llvm`, `edg-gcc`, `edg-c-clang`, `edg-c-gcc`,
+/// `clang`, `gcc`, `edg-fe-c`, `clang-fe-c`, `gcc-fe-c`).
+fn builtin_c_specs() -> Vec<CompilerSpec> {
+    let mut specs = edg_native_c_specs();
+    specs.extend(edg_legacy_c_specs());
+    specs.extend(system_c_specs());
+    specs.extend(frontend_only_c_specs());
+    specs
+}
+
+/// Constructs native single-stage EDG C pipelines (`edg-llvm` and `edg-gcc`).
+///
+/// # Returns
+///
+/// Returns `edg-llvm` and `edg-gcc` [`CompilerSpec`] entries.
+fn edg_native_c_specs() -> Vec<CompilerSpec> {
+    let profiles = matched_c_cxx_profiles();
+    let edg_llvm = CompilerSpec {
+        id: CompilerId::from_static("edg-llvm"),
+        name: CompilerDisplayName::from_static("EDG cpfe + Native LLVM Backend (--backend=llvm)"),
+        language: LanguageId::c(),
+        binaries: vec![BinaryName::from_static("cpfe")],
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: None,
+        version_strategy: VersionProbeStrategy::CliBannerWithProvenanceFallback,
+        source: Some(edg_maintained_source(
+            CompanionLayout::EdgLlvmBackend,
+            &["edgcpp+llvm+gcc", "edgcpp+llvm"],
+        )),
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Edg,
+            BackendFamily::Llvm,
+        )),
+        phase_timing_flag: Some(CommandArg::from_static("--timing")),
+        mode: ExecutionMode::AheadOfTime {
+            compile_template: tpl_vec(&[
+                "--backend=llvm",
+                "-std=gnu17",
+                "{profile_flags}",
+                "{input}",
+                "-o",
+                "{output}",
+            ]),
+            object_compile_template: Some(tpl_vec(&[
+                "--backend=llvm",
+                "-std=gnu17",
+                "{profile_flags}",
+                "-c",
+                "{input}",
+                "-o",
+                "{output}",
+            ])),
+            run_template: tpl_vec(&["{program_args}"]),
+        },
+        profiles: profiles.clone(),
+    };
+
+    let edg_gcc = CompilerSpec {
+        id: CompilerId::from_static("edg-gcc"),
+        name: CompilerDisplayName::from_static(
+            "EDG cpfe + Native GCC/libgccjit Backend (--backend=gcc)",
+        ),
+        language: LanguageId::c(),
+        binaries: vec![BinaryName::from_static("cpfe")],
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: None,
+        version_strategy: VersionProbeStrategy::CliBannerWithProvenanceFallback,
+        source: Some(edg_maintained_source(
+            CompanionLayout::EdgGccBackend,
+            &["edgcpp+llvm+gcc", "edgcpp+gcc"],
+        )),
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Edg,
+            BackendFamily::Gcc,
+        )),
+        phase_timing_flag: Some(CommandArg::from_static("--timing")),
+        mode: ExecutionMode::AheadOfTime {
+            compile_template: tpl_vec(&[
+                "--backend=gcc",
+                "-std=gnu17",
+                "{profile_flags}",
+                "{input}",
+                "-o",
+                "{output}",
+            ]),
+            object_compile_template: Some(tpl_vec(&[
+                "--backend=gcc",
+                "-std=gnu17",
+                "{profile_flags}",
+                "-c",
+                "{input}",
+                "-o",
+                "{output}",
+            ])),
+            run_template: tpl_vec(&["{program_args}"]),
+        },
+        profiles,
+    };
+
+    vec![edg_llvm, edg_gcc]
+}
+
+/// Constructs two-stage legacy `c_gen_be` (`.int.c`) C pipelines (`edg-c-clang` and `edg-c-gcc`).
+///
+/// # Returns
+///
+/// Returns `edg-c-clang` and `edg-c-gcc` [`CompilerSpec`] entries.
+fn edg_legacy_c_specs() -> Vec<CompilerSpec> {
+    let profiles = matched_c_cxx_profiles();
+    let c_source = edg_maintained_source(
+        CompanionLayout::EdgCBackend,
+        &["edgcpp+llvm+gcc", "edgcpp+llvm", "edgcpp+gcc"],
+    );
+    let stage1 = tpl_vec(&[
+        "--backend=c",
+        "-std=gnu17",
+        "--gen_c_file_name={intermediate}",
+        "{input}",
+    ]);
+    let stage2_exe = tpl_vec(&[
+        "-x",
+        "c",
+        "{profile_flags}",
+        "-w",
+        "{intermediate}",
+        "-o",
+        "{output}",
+    ]);
+    let stage2_obj = tpl_vec(&[
+        "-x",
+        "c",
+        "{profile_flags}",
+        "-w",
+        "-c",
+        "{intermediate}",
+        "-o",
+        "{output}",
+    ]);
+
+    let edg_c_clang = CompilerSpec {
+        id: CompilerId::from_static("edg-c-clang"),
+        name: CompilerDisplayName::from_static("EDG Legacy c_gen_be (.int.c) + Clang"),
+        language: LanguageId::c(),
+        binaries: vec![BinaryName::from_static("cpfe")],
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: None,
+        version_strategy: VersionProbeStrategy::CliBannerWithProvenanceFallback,
+        source: Some(c_source.clone()),
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Edg,
+            BackendFamily::TranspiledCLlvm,
+        )),
+        phase_timing_flag: Some(CommandArg::from_static("--timing")),
+        mode: ExecutionMode::TranspiledAheadOfTime {
+            stage1_template: stage1.clone(),
+            intermediate_extension: "int.c".to_string(),
+            downstream_binaries: vec![BinaryName::from_static("clang")],
+            downstream_version_exclude: None,
+            stage2_compile_template: stage2_exe.clone(),
+            stage2_object_template: Some(stage2_obj.clone()),
+            run_template: tpl_vec(&["{program_args}"]),
+        },
+        profiles: profiles.clone(),
+    };
+
+    let edg_c_gcc = CompilerSpec {
+        id: CompilerId::from_static("edg-c-gcc"),
+        name: CompilerDisplayName::from_static("EDG Legacy c_gen_be (.int.c) + GCC"),
+        language: LanguageId::c(),
+        binaries: vec![BinaryName::from_static("cpfe")],
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: None,
+        version_strategy: VersionProbeStrategy::CliBannerWithProvenanceFallback,
+        source: Some(c_source),
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Edg,
+            BackendFamily::TranspiledCGcc,
+        )),
+        phase_timing_flag: Some(CommandArg::from_static("--timing")),
+        mode: ExecutionMode::TranspiledAheadOfTime {
+            stage1_template: stage1,
+            intermediate_extension: "int.c".to_string(),
+            downstream_binaries: gnu_gcc_binaries(),
+            downstream_version_exclude: Some("clang".to_string()),
+            stage2_compile_template: stage2_exe,
+            stage2_object_template: Some(stage2_obj),
+            run_template: tpl_vec(&["{program_args}"]),
+        },
+        profiles,
+    };
+
+    vec![edg_c_clang, edg_c_gcc]
+}
+
+/// Constructs native reference C compilers (`clang` and `gcc`).
+///
+/// # Returns
+///
+/// Returns `clang` and `gcc` [`CompilerSpec`] entries.
+fn system_c_specs() -> Vec<CompilerSpec> {
+    let profiles = matched_c_cxx_profiles();
+    let c_aot = ExecutionMode::AheadOfTime {
+        compile_template: tpl_vec(&["-std=gnu17", "{profile_flags}", "{input}", "-o", "{output}"]),
+        object_compile_template: Some(tpl_vec(&[
+            "-std=gnu17",
+            "{profile_flags}",
+            "-c",
+            "{input}",
+            "-o",
+            "{output}",
+        ])),
+        run_template: tpl_vec(&["{program_args}"]),
+    };
+
+    let clang = CompilerSpec {
+        id: CompilerId::from_static("clang"),
+        name: CompilerDisplayName::from_static("Clang Native C Compiler (clang)"),
+        language: LanguageId::c(),
+        binaries: vec![BinaryName::from_static("clang")],
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: None,
+        version_strategy: VersionProbeStrategy::CliBanner,
+        source: None,
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Clang,
+            BackendFamily::Llvm,
+        )),
+        phase_timing_flag: None,
+        mode: c_aot.clone(),
+        profiles: profiles.clone(),
+    };
+
+    let gcc = CompilerSpec {
+        id: CompilerId::from_static("gcc"),
+        name: CompilerDisplayName::from_static("GNU C Compiler (gcc)"),
+        language: LanguageId::c(),
+        binaries: gnu_gcc_binaries(),
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: Some("clang".to_string()),
+        version_strategy: VersionProbeStrategy::CliBanner,
+        source: None,
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Gcc,
+            BackendFamily::Gcc,
+        )),
+        phase_timing_flag: None,
+        mode: c_aot,
+        profiles,
+    };
+
+    vec![clang, gcc]
+}
+
+/// Constructs C frontend-only syntax/semantic check pipelines (`edg-fe-c`, `clang-fe-c`, `gcc-fe-c`).
+///
+/// # Returns
+///
+/// Returns 3 C [`CompilerSpec`] entries.
+fn frontend_only_c_specs() -> Vec<CompilerSpec> {
+    let c_fe_mode = ExecutionMode::FrontendOnly {
+        check_template: tpl_vec(&["-std=gnu17", "-fsyntax-only", "{input}"]),
+    };
+
+    let edg_fe = CompilerSpec {
+        id: CompilerId::from_static("edg-fe-c"),
+        name: CompilerDisplayName::from_static("EDG cpfe C Front-End Only (-fsyntax-only)"),
+        language: LanguageId::c(),
+        binaries: vec![BinaryName::from_static("cpfe")],
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: None,
+        version_strategy: VersionProbeStrategy::CliBannerWithProvenanceFallback,
+        source: Some(edg_maintained_source(
+            CompanionLayout::EdgCBackend,
+            &["edgcpp+llvm+gcc", "edgcpp+llvm", "edgcpp+gcc"],
+        )),
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Edg,
+            BackendFamily::FrontendOnly,
+        )),
+        phase_timing_flag: Some(CommandArg::from_static("--timing")),
+        mode: c_fe_mode.clone(),
+        profiles: BTreeMap::new(),
+    };
+
+    let clang_fe = CompilerSpec {
+        id: CompilerId::from_static("clang-fe-c"),
+        name: CompilerDisplayName::from_static("Clang C Front-End Only (-fsyntax-only)"),
+        language: LanguageId::c(),
+        binaries: vec![BinaryName::from_static("clang")],
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: None,
+        version_strategy: VersionProbeStrategy::CliBanner,
+        source: None,
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Clang,
+            BackendFamily::FrontendOnly,
+        )),
+        phase_timing_flag: None,
+        mode: c_fe_mode.clone(),
+        profiles: BTreeMap::new(),
+    };
+
+    let gcc_fe = CompilerSpec {
+        id: CompilerId::from_static("gcc-fe-c"),
+        name: CompilerDisplayName::from_static("GCC C Front-End Only (-fsyntax-only)"),
+        language: LanguageId::c(),
+        binaries: gnu_gcc_binaries(),
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: Some("clang".to_string()),
+        version_strategy: VersionProbeStrategy::CliBanner,
+        source: None,
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Gcc,
+            BackendFamily::FrontendOnly,
+        )),
+        phase_timing_flag: None,
+        mode: c_fe_mode,
+        profiles: BTreeMap::new(),
+    };
+
+    vec![edg_fe, clang_fe, gcc_fe]
+}
+
+/// Constructs all 11 built-in ISO C++ `(Frontend × Backend)` pipeline specifications.
+///
+/// # Returns
+///
+/// Returns built-in C++ [`CompilerSpec`] definitions (`edgxx-llvm`, `edgxx-gcc`, `edgxx-c-clang`,
+/// `edgxx-c-gcc`, `edgxx-cp-clangxx`, `edgxx-cp-gxx`, `clangxx`, `gxx`, `edg-fe-cpp`,
+/// `clang-fe-cpp`, `gcc-fe-cpp`).
+fn builtin_cpp_specs() -> Vec<CompilerSpec> {
+    let mut specs = edg_native_cpp_specs();
+    specs.extend(edg_c_backend_cpp_specs());
+    specs.extend(edg_cp_backend_cpp_specs());
+    specs.extend(system_cpp_specs());
+    specs.extend(frontend_only_cpp_specs());
+    specs
+}
+
+/// Constructs native single-stage EDG C++20 pipelines (`edgxx-llvm` and `edgxx-gcc`).
+///
+/// # Returns
+///
+/// Returns `edgxx-llvm` and `edgxx-gcc` [`CompilerSpec`] entries.
+fn edg_native_cpp_specs() -> Vec<CompilerSpec> {
+    let profiles = matched_c_cxx_profiles();
+    let edg_cxx_bins = vec![
+        BinaryName::from_static("edg++"),
+        BinaryName::from_static("cpfe"),
+    ];
+
+    let edgxx_llvm = CompilerSpec {
+        id: CompilerId::from_static("edgxx-llvm"),
+        name: CompilerDisplayName::from_static("EDG edg++ + Native LLVM Backend (--backend=llvm)"),
+        language: LanguageId::cpp(),
+        binaries: edg_cxx_bins.clone(),
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: None,
+        version_strategy: VersionProbeStrategy::CliBannerWithProvenanceFallback,
+        source: Some(edg_maintained_source(
+            CompanionLayout::EdgLlvmBackend,
+            &["edgcpp+llvm+gcc", "edgcpp+llvm"],
+        )),
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Edg,
+            BackendFamily::Llvm,
+        )),
+        phase_timing_flag: Some(CommandArg::from_static("--timing")),
+        mode: ExecutionMode::AheadOfTime {
+            compile_template: tpl_vec(&[
+                "--backend=llvm",
+                "-std=c++20",
+                "{profile_flags}",
+                "{input}",
+                "-o",
+                "{output}",
+            ]),
+            object_compile_template: Some(tpl_vec(&[
+                "--backend=llvm",
+                "-std=c++20",
+                "{profile_flags}",
+                "-c",
+                "{input}",
+                "-o",
+                "{output}",
+            ])),
+            run_template: tpl_vec(&["{program_args}"]),
+        },
+        profiles: profiles.clone(),
+    };
+
+    let edgxx_gcc = CompilerSpec {
+        id: CompilerId::from_static("edgxx-gcc"),
+        name: CompilerDisplayName::from_static(
+            "EDG edg++ + Native GCC/libgccjit Backend (--backend=gcc)",
+        ),
+        language: LanguageId::cpp(),
+        binaries: edg_cxx_bins,
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: None,
+        version_strategy: VersionProbeStrategy::CliBannerWithProvenanceFallback,
+        source: Some(edg_maintained_source(
+            CompanionLayout::EdgGccBackend,
+            &["edgcpp+llvm+gcc", "edgcpp+gcc"],
+        )),
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Edg,
+            BackendFamily::Gcc,
+        )),
+        phase_timing_flag: Some(CommandArg::from_static("--timing")),
+        mode: ExecutionMode::AheadOfTime {
+            compile_template: tpl_vec(&[
+                "--backend=gcc",
+                "-std=c++20",
+                "{profile_flags}",
+                "{input}",
+                "-o",
+                "{output}",
+            ]),
+            object_compile_template: Some(tpl_vec(&[
+                "--backend=gcc",
+                "-std=c++20",
+                "{profile_flags}",
+                "-c",
+                "{input}",
+                "-o",
+                "{output}",
+            ])),
+            run_template: tpl_vec(&["{program_args}"]),
+        },
+        profiles,
+    };
+
+    vec![edgxx_llvm, edgxx_gcc]
+}
+
+/// Constructs two-stage legacy `c_gen_be` (`.int.c`) C++ transpiler pipelines (`edgxx-c-clang` and `edgxx-c-gcc`).
+///
+/// # Returns
+///
+/// Returns `edgxx-c-clang` and `edgxx-c-gcc` [`CompilerSpec`] entries.
+fn edg_c_backend_cpp_specs() -> Vec<CompilerSpec> {
+    let profiles = matched_c_cxx_profiles();
+    let edg_cxx_bins = vec![
+        BinaryName::from_static("edg++"),
+        BinaryName::from_static("cpfe"),
+    ];
+    let source = edg_maintained_source(
+        CompanionLayout::EdgCBackend,
+        &["edgcpp+llvm+gcc", "edgcpp+llvm", "edgcpp+gcc"],
+    );
+    let stage1 = tpl_vec(&[
+        "--backend=c",
+        "-std=c++20",
+        "--gen_c_file_name={intermediate}",
+        "{input}",
+    ]);
+    let stage2_exe = tpl_vec(&[
+        "-x",
+        "c",
+        "{profile_flags}",
+        "-w",
+        "{intermediate}",
+        "-o",
+        "{output}",
+    ]);
+    let stage2_obj = tpl_vec(&[
+        "-x",
+        "c",
+        "{profile_flags}",
+        "-w",
+        "-c",
+        "{intermediate}",
+        "-o",
+        "{output}",
+    ]);
+
+    let edgxx_c_clang = CompilerSpec {
+        id: CompilerId::from_static("edgxx-c-clang"),
+        name: CompilerDisplayName::from_static("EDG Legacy c_gen_be (.int.c) + Clang++ Link"),
+        language: LanguageId::cpp(),
+        binaries: edg_cxx_bins.clone(),
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: None,
+        version_strategy: VersionProbeStrategy::CliBannerWithProvenanceFallback,
+        source: Some(source.clone()),
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Edg,
+            BackendFamily::TranspiledCLlvm,
+        )),
+        phase_timing_flag: Some(CommandArg::from_static("--timing")),
+        mode: ExecutionMode::TranspiledAheadOfTime {
+            stage1_template: stage1.clone(),
+            intermediate_extension: "int.c".to_string(),
+            downstream_binaries: vec![BinaryName::from_static("clang++")],
+            downstream_version_exclude: None,
+            stage2_compile_template: stage2_exe.clone(),
+            stage2_object_template: Some(stage2_obj.clone()),
+            run_template: tpl_vec(&["{program_args}"]),
+        },
+        profiles: profiles.clone(),
+    };
+
+    let edgxx_c_gcc = CompilerSpec {
+        id: CompilerId::from_static("edgxx-c-gcc"),
+        name: CompilerDisplayName::from_static("EDG Legacy c_gen_be (.int.c) + G++ Link"),
+        language: LanguageId::cpp(),
+        binaries: edg_cxx_bins,
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: None,
+        version_strategy: VersionProbeStrategy::CliBannerWithProvenanceFallback,
+        source: Some(source),
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Edg,
+            BackendFamily::TranspiledCGcc,
+        )),
+        phase_timing_flag: Some(CommandArg::from_static("--timing")),
+        mode: ExecutionMode::TranspiledAheadOfTime {
+            stage1_template: stage1,
+            intermediate_extension: "int.c".to_string(),
+            downstream_binaries: gnu_gxx_binaries(),
+            downstream_version_exclude: Some("clang".to_string()),
+            stage2_compile_template: stage2_exe,
+            stage2_object_template: Some(stage2_obj),
+            run_template: tpl_vec(&["{program_args}"]),
+        },
+        profiles,
+    };
+
+    vec![edgxx_c_clang, edgxx_c_gcc]
+}
+
+/// Constructs two-stage legacy `cp_gen_be` (`.int.cpp`) C++ transpiler pipelines (`edgxx-cp-clangxx` and `edgxx-cp-gxx`).
+///
+/// # Returns
+///
+/// Returns `edgxx-cp-clangxx` and `edgxx-cp-gxx` [`CompilerSpec`] entries.
+fn edg_cp_backend_cpp_specs() -> Vec<CompilerSpec> {
+    let profiles = matched_c_cxx_profiles();
+    let source = edg_maintained_source(
+        CompanionLayout::EdgCpBackend,
+        &["edgcpp+llvm+gcc", "edgcpp+llvm", "edgcpp+gcc"],
+    );
+    let stage1 = tpl_vec(&["--c++20", "--gen_c_file_name={intermediate}", "{input}"]);
+    let stage2_exe = tpl_vec(&[
+        "-std=c++20",
+        "-fsized-deallocation",
+        "-Davailability(...)=",
+        "-D__availability__(...)=",
+        "-DATOMIC_VAR_INIT(x)=(x)",
+        "{profile_flags}",
+        "-w",
+        "{intermediate}",
+        "-o",
+        "{output}",
+    ]);
+    let stage2_obj = tpl_vec(&[
+        "-std=c++20",
+        "-fsized-deallocation",
+        "-Davailability(...)=",
+        "-D__availability__(...)=",
+        "-DATOMIC_VAR_INIT(x)=(x)",
+        "{profile_flags}",
+        "-w",
+        "-c",
+        "{intermediate}",
+        "-o",
+        "{output}",
+    ]);
+
+    let edgxx_cp_clangxx = CompilerSpec {
+        id: CompilerId::from_static("edgxx-cp-clangxx"),
+        name: CompilerDisplayName::from_static("EDG Legacy cp_gen_be (.int.cpp) + Clang++"),
+        language: LanguageId::cpp(),
+        binaries: vec![BinaryName::from_static("cpfe-cp")],
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: None,
+        version_strategy: VersionProbeStrategy::CliBannerWithProvenanceFallback,
+        source: Some(source.clone()),
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Edg,
+            BackendFamily::TranspiledCppLlvm,
+        )),
+        phase_timing_flag: Some(CommandArg::from_static("--timing")),
+        mode: ExecutionMode::TranspiledAheadOfTime {
+            stage1_template: stage1.clone(),
+            intermediate_extension: "int.cpp".to_string(),
+            downstream_binaries: vec![BinaryName::from_static("clang++")],
+            downstream_version_exclude: None,
+            stage2_compile_template: stage2_exe.clone(),
+            stage2_object_template: Some(stage2_obj.clone()),
+            run_template: tpl_vec(&["{program_args}"]),
+        },
+        profiles: profiles.clone(),
+    };
+
+    let edgxx_cp_gxx = CompilerSpec {
+        id: CompilerId::from_static("edgxx-cp-gxx"),
+        name: CompilerDisplayName::from_static("EDG Legacy cp_gen_be (.int.cpp) + G++"),
+        language: LanguageId::cpp(),
+        binaries: vec![BinaryName::from_static("cpfe-cp")],
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: None,
+        version_strategy: VersionProbeStrategy::CliBannerWithProvenanceFallback,
+        source: Some(source),
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Edg,
+            BackendFamily::TranspiledCppGcc,
+        )),
+        phase_timing_flag: Some(CommandArg::from_static("--timing")),
+        mode: ExecutionMode::TranspiledAheadOfTime {
+            stage1_template: stage1,
+            intermediate_extension: "int.cpp".to_string(),
+            downstream_binaries: gnu_gxx_binaries(),
+            downstream_version_exclude: Some("clang".to_string()),
+            stage2_compile_template: stage2_exe,
+            stage2_object_template: Some(stage2_obj),
+            run_template: tpl_vec(&["{program_args}"]),
+        },
+        profiles,
+    };
+
+    vec![edgxx_cp_clangxx, edgxx_cp_gxx]
+}
+
+/// Constructs native reference C++ compilers (`clangxx` and `gxx`).
+///
+/// # Returns
+///
+/// Returns `clangxx` and `gxx` [`CompilerSpec`] entries.
+fn system_cpp_specs() -> Vec<CompilerSpec> {
+    let profiles = matched_c_cxx_profiles();
+    let cxx_aot = ExecutionMode::AheadOfTime {
+        compile_template: tpl_vec(&["-std=c++20", "{profile_flags}", "{input}", "-o", "{output}"]),
+        object_compile_template: Some(tpl_vec(&[
+            "-std=c++20",
+            "{profile_flags}",
+            "-c",
+            "{input}",
+            "-o",
+            "{output}",
+        ])),
+        run_template: tpl_vec(&["{program_args}"]),
+    };
+
+    let clangxx = CompilerSpec {
+        id: CompilerId::from_static("clangxx"),
+        name: CompilerDisplayName::from_static("Clang++ Native C++ Compiler (clang++)"),
+        language: LanguageId::cpp(),
+        binaries: vec![BinaryName::from_static("clang++")],
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: None,
+        version_strategy: VersionProbeStrategy::CliBanner,
+        source: None,
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Clang,
+            BackendFamily::Llvm,
+        )),
+        phase_timing_flag: None,
+        mode: cxx_aot.clone(),
+        profiles: profiles.clone(),
+    };
+
+    let gxx = CompilerSpec {
+        id: CompilerId::from_static("gxx"),
+        name: CompilerDisplayName::from_static("GNU C++ Compiler (g++)"),
+        language: LanguageId::cpp(),
+        binaries: gnu_gxx_binaries(),
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: Some("clang".to_string()),
+        version_strategy: VersionProbeStrategy::CliBanner,
+        source: None,
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Gcc,
+            BackendFamily::Gcc,
+        )),
+        phase_timing_flag: None,
+        mode: cxx_aot,
+        profiles,
+    };
+
+    vec![clangxx, gxx]
+}
+
+/// Constructs C++ frontend-only syntax/semantic check pipelines (`edg-fe-cpp`, `clang-fe-cpp`, `gcc-fe-cpp`).
+///
+/// # Returns
+///
+/// Returns 3 C++ [`CompilerSpec`] entries.
+fn frontend_only_cpp_specs() -> Vec<CompilerSpec> {
+    let cxx_fe_mode = ExecutionMode::FrontendOnly {
+        check_template: tpl_vec(&["-std=c++20", "-fsyntax-only", "{input}"]),
+    };
+
+    let edg_fe = CompilerSpec {
+        id: CompilerId::from_static("edg-fe-cpp"),
+        name: CompilerDisplayName::from_static("EDG edg++ C++ Front-End Only (-fsyntax-only)"),
+        language: LanguageId::cpp(),
+        binaries: vec![
+            BinaryName::from_static("edg++"),
+            BinaryName::from_static("cpfe"),
+        ],
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: None,
+        version_strategy: VersionProbeStrategy::CliBannerWithProvenanceFallback,
+        source: Some(edg_maintained_source(
+            CompanionLayout::EdgCBackend,
+            &["edgcpp+llvm+gcc", "edgcpp+llvm", "edgcpp+gcc"],
+        )),
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Edg,
+            BackendFamily::FrontendOnly,
+        )),
+        phase_timing_flag: Some(CommandArg::from_static("--timing")),
+        mode: cxx_fe_mode.clone(),
+        profiles: BTreeMap::new(),
+    };
+
+    let clang_fe = CompilerSpec {
+        id: CompilerId::from_static("clang-fe-cpp"),
+        name: CompilerDisplayName::from_static("Clang++ C++ Front-End Only (-fsyntax-only)"),
+        language: LanguageId::cpp(),
+        binaries: vec![BinaryName::from_static("clang++")],
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: None,
+        version_strategy: VersionProbeStrategy::CliBanner,
+        source: None,
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Clang,
+            BackendFamily::FrontendOnly,
+        )),
+        phase_timing_flag: None,
+        mode: cxx_fe_mode.clone(),
+        profiles: BTreeMap::new(),
+    };
+
+    let gcc_fe = CompilerSpec {
+        id: CompilerId::from_static("gcc-fe-cpp"),
+        name: CompilerDisplayName::from_static("G++ C++ Front-End Only (-fsyntax-only)"),
+        language: LanguageId::cpp(),
+        binaries: gnu_gxx_binaries(),
+        version_args: static_args(&["--version"]),
+        version_match: None,
+        version_exclude: Some("clang".to_string()),
+        version_strategy: VersionProbeStrategy::CliBanner,
+        source: None,
+        taxonomy: Some(PipelineTaxonomy::new(
+            CompilerFrontend::Gcc,
+            BackendFamily::FrontendOnly,
+        )),
+        phase_timing_flag: None,
+        mode: cxx_fe_mode,
+        profiles: BTreeMap::new(),
+    };
+
+    vec![edg_fe, clang_fe, gcc_fe]
 }

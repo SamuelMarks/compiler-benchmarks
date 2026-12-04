@@ -192,6 +192,20 @@ pub struct TestName(
 );
 
 impl TestName {
+    /// Constructs a [`TestName`] from a known-valid static string inside this crate.
+    ///
+    /// # Arguments
+    ///
+    /// * `static_name` - Compile-time constant test slug.
+    ///
+    /// # Returns
+    ///
+    /// Returns `TestName`.
+    #[must_use]
+    pub(crate) fn from_static(static_name: &'static str) -> Self {
+        Self(static_name.to_string())
+    }
+
     /// Validates and constructs a [`TestName`].
     ///
     /// # Arguments
@@ -296,6 +310,26 @@ impl LanguageId {
     #[must_use]
     pub fn cobol() -> Self {
         Self("cobol".to_string())
+    }
+
+    /// Canonical language identifier for ISO C (`"c"`).
+    ///
+    /// # Returns
+    ///
+    /// Returns `LanguageId("c")`.
+    #[must_use]
+    pub fn c() -> Self {
+        Self("c".to_string())
+    }
+
+    /// Canonical language identifier for ISO C++ (`"cpp"`).
+    ///
+    /// # Returns
+    ///
+    /// Returns `LanguageId("cpp")`.
+    #[must_use]
+    pub fn cpp() -> Self {
+        Self("cpp".to_string())
     }
 
     /// Validates and normalizes a custom or built-in [`LanguageId`] to ASCII lowercase.
@@ -3885,5 +3919,356 @@ impl core::fmt::Display for CompilerOriginKind {
     /// Returns `core::fmt::Result`.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Identifies which stage of a two-stage transpiler pipeline (`TranspiledAheadOfTime`) executed or failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranspileStage {
+    /// Stage 1: Frontend source-to-source transpilation emitting `.int.c` or `.int.cpp`.
+    Stage1FrontendEmit,
+    /// Stage 2: Downstream host C/C++ compiler compiling the intermediate source to native code.
+    Stage2DownstreamCompile,
+}
+
+impl TranspileStage {
+    /// Canonical kebab-case stage label.
+    ///
+    /// # Returns
+    ///
+    /// Returns `"stage1-frontend-emit"` or `"stage2-downstream-compile"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stage1FrontendEmit => "stage1-frontend-emit",
+            Self::Stage2DownstreamCompile => "stage2-downstream-compile",
+        }
+    }
+}
+
+impl core::fmt::Display for TranspileStage {
+    /// Formats the canonical transpilation stage label.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// Returns `core::fmt::Result`.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Identifies the parser/semantic-analysis frontend family in a `(Frontend × Backend)` pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompilerFrontend {
+    /// Edison Design Group C/C++ Front End (`cpfe` / `edg++` / `cpfe-cp`).
+    Edg,
+    /// LLVM Clang C/C++ Frontend (`clang` / `clang++`).
+    Clang,
+    /// GNU Compiler Collection C/C++ Frontend (`gcc` / `g++`).
+    Gcc,
+    /// Other or custom language frontend.
+    Custom,
+}
+
+impl CompilerFrontend {
+    /// Canonical kebab-case frontend label.
+    ///
+    /// # Returns
+    ///
+    /// Returns `"edg"`, `"clang"`, `"gcc"`, or `"custom"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Edg => "edg",
+            Self::Clang => "clang",
+            Self::Gcc => "gcc",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+impl core::fmt::Display for CompilerFrontend {
+    /// Formats the canonical frontend identifier.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// Returns `core::fmt::Result`.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Identifies the shared downstream optimizer family used for matched-backend comparisons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OptimizerFamily {
+    /// LLVM `PassBuilder` + `TargetMachine` mid-end/back-end (`edg-llvm`, `clang`, `edg-c-clang`, `edgxx-cp-clangxx`).
+    Llvm,
+    /// GCC GIMPLE/RTL mid-end/back-end (`edg-gcc`, `gcc`, `edg-c-gcc`, `edgxx-cp-gxx`).
+    Gcc,
+    /// Pure frontend syntax/semantic/IL analysis with zero backend optimizer (`*-fe-*`).
+    FrontendOnly,
+    /// Custom or language-specific optimizer/runtime.
+    Custom,
+}
+
+impl OptimizerFamily {
+    /// Canonical kebab-case optimizer family label.
+    ///
+    /// # Returns
+    ///
+    /// Returns `"llvm"`, `"gcc"`, `"frontend-only"`, or `"custom"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Llvm => "llvm",
+            Self::Gcc => "gcc",
+            Self::FrontendOnly => "frontend-only",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+impl core::fmt::Display for OptimizerFamily {
+    /// Formats the canonical optimizer family label.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// Returns `core::fmt::Result`.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Identifies the specific code-generation backend architecture in a `(Frontend × Backend)` pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BackendFamily {
+    /// Direct in-memory LLVM IR code generation (`llvm_gen_be` or `clang::CodeGen`).
+    Llvm,
+    /// Direct in-memory GCC GIMPLE/RTL code generation (`gcc_gen_be` via `libgccjit` or native `cc1`/`cc1plus`).
+    Gcc,
+    /// Two-stage source-to-source C emission (`c_gen_be` `.int.c`) compiled by Clang/LLVM.
+    TranspiledCLlvm,
+    /// Two-stage source-to-source C emission (`c_gen_be` `.int.c`) compiled by GCC.
+    TranspiledCGcc,
+    /// Two-stage source-to-source C++ emission (`cp_gen_be` `.int.cpp`) compiled by Clang++/LLVM.
+    TranspiledCppLlvm,
+    /// Two-stage source-to-source C++ emission (`cp_gen_be` `.int.cpp`) compiled by G++.
+    TranspiledCppGcc,
+    /// Syntax, semantic, and IL analysis only (`--fe_only` / `-fsyntax-only`), emitting no code.
+    FrontendOnly,
+    /// Custom or non-C/C++ backend pipeline.
+    Custom,
+}
+
+impl BackendFamily {
+    /// Canonical kebab-case backend family label.
+    ///
+    /// # Returns
+    ///
+    /// Returns the kebab-case identifier string for this [`BackendFamily`].
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Llvm => "llvm",
+            Self::Gcc => "gcc",
+            Self::TranspiledCLlvm => "transpiled-c-llvm",
+            Self::TranspiledCGcc => "transpiled-c-gcc",
+            Self::TranspiledCppLlvm => "transpiled-cpp-llvm",
+            Self::TranspiledCppGcc => "transpiled-cpp-gcc",
+            Self::FrontendOnly => "frontend-only",
+            Self::Custom => "custom",
+        }
+    }
+
+    /// Maps `self` to its default downstream [`OptimizerFamily`].
+    ///
+    /// # Returns
+    ///
+    /// Returns the corresponding [`OptimizerFamily`].
+    #[must_use]
+    pub const fn default_optimizer_family(self) -> OptimizerFamily {
+        match self {
+            Self::Llvm | Self::TranspiledCLlvm | Self::TranspiledCppLlvm => OptimizerFamily::Llvm,
+            Self::Gcc | Self::TranspiledCGcc | Self::TranspiledCppGcc => OptimizerFamily::Gcc,
+            Self::FrontendOnly => OptimizerFamily::FrontendOnly,
+            Self::Custom => OptimizerFamily::Custom,
+        }
+    }
+}
+
+impl core::fmt::Display for BackendFamily {
+    /// Formats the canonical backend family label.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// Returns `core::fmt::Result`.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Compilation and execution lifecycle target of an individual [`crate::model::BenchmarkTest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestKind {
+    /// Compile a runnable program, verify stdout/exit code, and benchmark execution (`default`).
+    #[default]
+    Executable,
+    /// Compile a translation unit without `main()` to a relocatable `.o` object file (skipping execution).
+    ObjectCompileOnly,
+    /// Run pure frontend syntax, semantic, and IL verification (`-fsyntax-only` / `--fe_only`) only.
+    FrontendSyntaxOnly,
+}
+
+impl TestKind {
+    /// Canonical snake-case identifier of this test kind.
+    ///
+    /// # Returns
+    ///
+    /// Returns `"executable"`, `"object_compile_only"`, or `"frontend_syntax_only"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Executable => "executable",
+            Self::ObjectCompileOnly => "object_compile_only",
+            Self::FrontendSyntaxOnly => "frontend_syntax_only",
+        }
+    }
+}
+
+impl core::fmt::Display for TestKind {
+    /// Formats the canonical test kind label.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// Returns `core::fmt::Result`.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Build-tree convention inspected when probing a Tier-1 local sibling `WiP` repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiblingBuildSystem {
+    /// Rust Cargo workspace (`Cargo.toml` + `target/[<triple>/]{release,debug}`).
+    #[default]
+    CargoWorkspace,
+    /// EDG `CMake` build tree (`CMakeLists.txt` + `src/version.h` + `build*/.../bin/{cpfe,edg++,cpfe-cp}`).
+    EdgCmake,
+}
+
+/// Validated lowercase filename prefix selecting a specific flavor among multi-flavor GitHub Release assets
+/// (such as `"edgcpp+llvm+gcc"`, `"edgcpp+llvm"`, or `"edgcpp+gcc"`).
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display, Serialize, Deserialize,
+)]
+#[serde(try_from = "String", into = "String")]
+pub struct ReleaseAssetPrefix(
+    /// Lowercase validated release asset filename prefix.
+    String,
+);
+
+impl ReleaseAssetPrefix {
+    /// Constructs a [`ReleaseAssetPrefix`] from a known-valid static string inside this crate.
+    ///
+    /// # Arguments
+    ///
+    /// * `static_prefix` - Compile-time constant lowercase asset prefix.
+    ///
+    /// # Returns
+    ///
+    /// Returns `ReleaseAssetPrefix`.
+    #[must_use]
+    pub(crate) fn from_static(static_prefix: &'static str) -> Self {
+        Self(static_prefix.to_string())
+    }
+
+    /// Validates and normalizes a [`ReleaseAssetPrefix`] to ASCII lowercase.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Candidate prefix string (e.g., `"edgcpp+llvm+gcc"`).
+    ///
+    /// # Returns
+    ///
+    /// Returns a validated [`ReleaseAssetPrefix`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidIdentifier`] if `raw` is empty, `"."`/`".."`, or contains path separators/spaces.
+    pub fn try_new(raw: impl AsRef<str>) -> Result<Self> {
+        validate_slug("release_asset_prefix", raw.as_ref(), true).map(Self)
+    }
+
+    /// Borrows the canonical lowercase asset prefix slice.
+    ///
+    /// # Returns
+    ///
+    /// Returns the validated `&str`.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ReleaseAssetPrefix {
+    /// Error returned when asset prefix validation fails.
+    type Error = Error;
+
+    /// Converts an owned `String` into a validated [`ReleaseAssetPrefix`].
+    ///
+    /// # Arguments
+    ///
+    /// * `value` - Candidate asset prefix string.
+    ///
+    /// # Returns
+    ///
+    /// Returns a validated [`ReleaseAssetPrefix`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidIdentifier`] when `value` violates slug rules.
+    fn try_from(value: String) -> Result<Self> {
+        Self::try_new(value)
+    }
+}
+
+impl From<ReleaseAssetPrefix> for String {
+    /// Extracts the inner `String` from `value`.
+    ///
+    /// # Arguments
+    ///
+    /// * `value` - Validated [`ReleaseAssetPrefix`].
+    ///
+    /// # Returns
+    ///
+    /// Returns the inner `String`.
+    fn from(value: ReleaseAssetPrefix) -> Self {
+        value.0
     }
 }

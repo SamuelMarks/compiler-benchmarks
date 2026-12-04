@@ -375,7 +375,7 @@ verification = "verify-output"      # "verify-output" | "skip-verification"
 c = "c"                             # Maps *.c -> LanguageId("c")
 
 # ============================================================================
-# 2. Custom Compiler Definitions (Optional — merges onto 15 built-ins)
+# 2. Custom Compiler Definitions (Optional — merges onto 35 built-ins)
 # ============================================================================
 [[compilers]]
 id = "nova-r"
@@ -384,10 +384,14 @@ language = "r"
 binaries = ["./target/release/nova-rc", "nova-rc"]
 version_args = ["--version"]
 version_match = "Nova R"            # Optional case-insensitive banner substring
+version_exclude = "clang"           # Optional forbidden banner substring
+phase_timing_flag = "--timing"      # Optional preflight flag emitting FE/BE CPU split
+taxonomy = { frontend = "custom", backend_family = "custom", optimizer_family = "custom" }
 
 [compilers.mode]
-kind = "ahead_of_time"              # "ahead_of_time" | "bytecode_vm" | "direct_interpret"
+kind = "ahead_of_time"              # "ahead_of_time" | "transpiled_ahead_of_time" | "bytecode_vm" | "direct_interpret" | "frontend_only"
 compile_template = ["{profile_flags}", "{input}", "-o", "{output}"]
+object_compile_template = ["{profile_flags}", "-c", "{input}", "-o", "{output}"]
 run_template = ["{program_args}"]
 
 [compilers.profiles.debug]
@@ -407,9 +411,11 @@ opt_level_token = "3"
 # 3. Per-Test Overrides & Explicit Definitions (Optional)
 # ============================================================================
 [tests.fibonacci]
+kind = "executable"                 # "executable" | "object_compile_only" | "frontend_syntax_only"
 args = ["20"]
 expected_exit_code = 0
 expected_stdout = "6765"
+skip_compilers = []                 # Optional compiler IDs excluded on this specific test
 
 [tests.stream_sum]
 stdin_file = "fixtures/numbers.txt"
@@ -1153,3 +1159,25 @@ Pushing an eligible tag (`v*` such as `v0.1.0`, or `YYYY-MM-DD` optionally suffi
 | `output verification failed for test '...' with compiler '...'` (`Error::OutputMismatch`) | Exit code or `stdout` disagreed with `expected.txt` or `[tests.<name>].expectation`. | Compare the `expected` vs `actual` strings in the error message. If floating-point formatting differs intentionally across languages, configure `[tests.<name>.language_expectations.<lang>]` or use `--skip-verify`. |
 | `hyperfine backend error: hyperfine binary was not found...` (`Error::Hyperfine`) | `--backend hyperfine` (or `backend = "hyperfine"`) was explicitly requested when `hyperfine` is not installed. | Install `hyperfine` on `PATH` or switch to `--backend auto` / `--backend native`. |
 | `CLI error: --max-runs (...) must be >= --min-runs (...)` (`Error::CliArgument` / `Error::ConfigValidation`) | `max_runs` was set lower than `min_runs` (note that `min_runs` defaults to `10` if not overridden!). | Either increase `--max-runs` or pass a smaller `--min-runs` alongside `--max-runs` (e.g., `--min-runs 3 --max-runs 5`). |
+| `transpilation stage '...' failed for test '...'` (`Error::TranspilationStageFailed`) | Stage 1 (`.int.c`/`.int.cpp` emission) or Stage 2 (downstream `clang`/`gcc`) of a `TranspiledAheadOfTime` pipeline returned non-zero. | Check `stage` (`stage1-frontend-emit` vs `stage2-downstream-compile`) and `stderr`; use `skip_compilers` on tests using dialect features unsupported by legacy C transpilers (such as C++20 `<coroutine>`). |
+| `downstream compiler for two-stage pipeline '...' was not found` (`Error::DownstreamCompilerNotFound`) | Stage-1 transpiler was found, but no non-excluded downstream C/C++ compiler was installed. | Install `clang`/`clang++` or real GNU `gcc`/`g++` (on macOS, `brew install llvm gcc` installs real GNU GCC alongside `/usr/bin/gcc`'s Apple Clang shim). |
+
+---
+
+## 12. Benchmarking C & C++ `(Frontend × Backend)` Pipelines (`suites/edgcpp/`)
+
+Because EDG (`cpfe` / `cpfe-cp`) is an ISO C/C++ front end that pairs with multiple code-generation backends (`llvm_gen_be`, `gcc_gen_be` via `libgccjit`, legacy `c_gen_be` `.int.c`, and legacy `cp_gen_be` `.int.cpp`), `cbench` models C and C++ toolchains along four controlled axes in `suites/edgcpp/bench.toml`:
+
+1. **Same-Frontend (`CompilerFrontend::Edg`), Cross-Backend Speedups (`relative_*_within_frontend`):** Compares `edg-llvm` / `edgxx-llvm` and `edg-gcc` / `edgxx-gcc` directly against two-stage `edg-c-*` and `edgxx-cp-*` transpilers on identical EDG IL inputs.
+2. **Same-Optimizer (`OptimizerFamily::Llvm` / `Gcc`), Cross-Frontend Speedups (`relative_*_within_optimizer`):** Pairs `edg-llvm` against matched `clang`, and `edg-gcc` against matched GNU `gcc`.
+3. **Object-Only & Frontend-Only Tests (`kind = "object_compile_only"` / `"frontend_syntax_only"`):** Benchmarks library translation units without `main()` (`-c -o <test>.o`) and pure syntax/Sema throughput (`-fsyntax-only`).
+4. **Internal EDG Phase Telemetry (`cpfe --timing`):** Automatically extracts `edg_fe_cpu_s` and `edg_be_cpu_s` from preflight `stderr` without adding measurement overhead to timed loops.
+
+```sh
+# Probe C/C++ pipelines from a local CMake build tree (falling back to SamuelMarks/edgcpp-compiler GitHub Releases)
+cbench compilers --config suites/edgcpp/bench.toml --language c,cpp --sibling-root /Volumes/external_repos
+
+# Verify all 9 C11/C++17/C++20 workloads and run full statistical benchmarks
+cbench verify --config suites/edgcpp/bench.toml --sibling-root /Volumes/external_repos
+cbench run --config suites/edgcpp/bench.toml --sibling-root /Volumes/external_repos --profile release
+```

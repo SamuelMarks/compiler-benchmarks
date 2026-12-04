@@ -6,16 +6,19 @@ use std::path::Path;
 use std::str::FromStr;
 
 use compiler_benchmarks::platform::{
-    ArchKind, OsKind, PlatformInfo, normalize_line_endings, select_release_archive_asset,
+    ArchKind, OsKind, PlatformInfo, normalize_line_endings,
+    select_flavored_release_archive_asset_by, select_release_archive_asset,
 };
 use compiler_benchmarks::types::{
-    ArchiveFormat, BackendSelection, BinaryName, ByteSize, CacheRefreshPolicy, ChecksumPolicy,
-    CommandArg, CompilerDisplayName, CompilerId, CompilerOriginKind, DetectedVersion, DownloadUrl,
-    DurationSeconds, EnvVarName, EnvVarValue, ExitStatusCode, GitCommitShort, GitWorktreeState,
-    GithubOwner, GithubRepoName, GithubRepoSlug, HardwareCounter, LanguageId, NetworkPolicy,
-    OptimizationProfile, OverwritePolicy, ReleaseAssetName, ReleaseTag, ReportFormat,
-    ResolutionPolicy, RunCount, RunScope, SampleCount, Sha256Digest, SiblingDirName, SpeedupRatio,
-    SuiteName, TargetBuildProfilePreference, TestName, VerificationPolicy, WarmupCount,
+    ArchiveFormat, BackendFamily, BackendSelection, BinaryName, ByteSize, CacheRefreshPolicy,
+    ChecksumPolicy, CommandArg, CompilerDisplayName, CompilerFrontend, CompilerId,
+    CompilerOriginKind, DetectedVersion, DownloadUrl, DurationSeconds, EnvVarName, EnvVarValue,
+    ExitStatusCode, GitCommitShort, GitWorktreeState, GithubOwner, GithubRepoName, GithubRepoSlug,
+    HardwareCounter, LanguageId, NetworkPolicy, OptimizationProfile, OptimizerFamily,
+    OverwritePolicy, ReleaseAssetName, ReleaseAssetPrefix, ReleaseTag, ReportFormat,
+    ResolutionPolicy, RunCount, RunScope, SampleCount, Sha256Digest, SiblingBuildSystem,
+    SiblingDirName, SpeedupRatio, SuiteName, TargetBuildProfilePreference, TestKind, TestName,
+    TranspileStage, VerificationPolicy, WarmupCount,
 };
 use compiler_benchmarks::{Error, Result};
 
@@ -908,6 +911,233 @@ fn release_tag_policy_rejections_and_platform_sort() -> Result<()> {
             && mac_arm.canonical_sort_key() < win_arm.canonical_sort_key()
             && win_arm.canonical_sort_key() < custom.canonical_sort_key(),
         "canonical_sort_key ordering across all OS/Arch variants",
+    )?;
+
+    Ok(())
+}
+
+/// Tests C/C++ `(Frontend × Backend)` taxonomy enums, `ReleaseAssetPrefix`, and flavored release archive selection.
+#[test]
+fn taxonomy_enums_release_asset_prefix_and_flavored_archive_matching() -> Result<()> {
+    check(
+        LanguageId::c().as_str() == "c" && LanguageId::cpp().as_str() == "cpp",
+        "LanguageId::c and LanguageId::cpp",
+    )?;
+
+    check(
+        TranspileStage::Stage1FrontendEmit.as_str() == "stage1-frontend-emit"
+            && TranspileStage::Stage2DownstreamCompile.to_string() == "stage2-downstream-compile",
+        "TranspileStage labels",
+    )?;
+    let stage_rt: TranspileStage =
+        serde_json::from_str(&serde_json::to_string(&TranspileStage::Stage1FrontendEmit)?)?;
+    check(
+        stage_rt == TranspileStage::Stage1FrontendEmit,
+        "TranspileStage serde",
+    )?;
+
+    for fe in [
+        CompilerFrontend::Edg,
+        CompilerFrontend::Clang,
+        CompilerFrontend::Gcc,
+        CompilerFrontend::Custom,
+    ] {
+        let back: CompilerFrontend = serde_json::from_str(&serde_json::to_string(&fe)?)?;
+        check(
+            back == fe && !fe.as_str().is_empty() && fe.to_string() == fe.as_str(),
+            "CompilerFrontend roundtrip",
+        )?;
+    }
+    for opt in [
+        OptimizerFamily::Llvm,
+        OptimizerFamily::Gcc,
+        OptimizerFamily::FrontendOnly,
+        OptimizerFamily::Custom,
+    ] {
+        let back: OptimizerFamily = serde_json::from_str(&serde_json::to_string(&opt)?)?;
+        check(
+            back == opt && !opt.as_str().is_empty() && opt.to_string() == opt.as_str(),
+            "OptimizerFamily roundtrip",
+        )?;
+    }
+    for be in [
+        BackendFamily::Llvm,
+        BackendFamily::Gcc,
+        BackendFamily::TranspiledCLlvm,
+        BackendFamily::TranspiledCGcc,
+        BackendFamily::TranspiledCppLlvm,
+        BackendFamily::TranspiledCppGcc,
+        BackendFamily::FrontendOnly,
+        BackendFamily::Custom,
+    ] {
+        let back: BackendFamily = serde_json::from_str(&serde_json::to_string(&be)?)?;
+        let def_opt = be.default_optimizer_family();
+        check(
+            back == be
+                && !be.as_str().is_empty()
+                && be.to_string() == be.as_str()
+                && !def_opt.as_str().is_empty(),
+            "BackendFamily roundtrip and default_optimizer_family",
+        )?;
+    }
+
+    check(
+        TestKind::default() == TestKind::Executable,
+        "TestKind default",
+    )?;
+    for kind in [
+        TestKind::Executable,
+        TestKind::ObjectCompileOnly,
+        TestKind::FrontendSyntaxOnly,
+    ] {
+        let back: TestKind = serde_json::from_str(&serde_json::to_string(&kind)?)?;
+        check(
+            back == kind && !kind.as_str().is_empty() && kind.to_string() == kind.as_str(),
+            "TestKind roundtrip",
+        )?;
+    }
+
+    check(
+        SiblingBuildSystem::default() == SiblingBuildSystem::CargoWorkspace,
+        "SiblingBuildSystem default",
+    )?;
+    for bs in [
+        SiblingBuildSystem::CargoWorkspace,
+        SiblingBuildSystem::EdgCmake,
+    ] {
+        let back: SiblingBuildSystem = serde_json::from_str(&serde_json::to_string(&bs)?)?;
+        check(back == bs, "SiblingBuildSystem roundtrip")?;
+    }
+    Ok(())
+}
+
+/// Tests `ReleaseAssetPrefix` validation, conversions, macOS LLVM dirs, and `release_platform_tokens`.
+#[test]
+fn release_asset_prefix_and_platform_tokens() -> Result<()> {
+    let pfx = ReleaseAssetPrefix::try_new("  EDGCPP+LLVM+GCC  ")?;
+    let pfx_owned = ReleaseAssetPrefix::try_from("edgcpp+llvm".to_string())?;
+    let pfx_json: ReleaseAssetPrefix = serde_json::from_str(&serde_json::to_string(&pfx)?)?;
+    let pfx_str: String = pfx_owned.into();
+    check(
+        pfx.as_str() == "edgcpp+llvm+gcc"
+            && pfx.to_string() == "edgcpp+llvm+gcc"
+            && pfx_json == pfx
+            && pfx_str == "edgcpp+llvm",
+        "ReleaseAssetPrefix conversions and serde",
+    )?;
+    for bad_pfx in ["", "   ", "..", "bad/slash", "bad space"] {
+        check(
+            ReleaseAssetPrefix::try_new(bad_pfx).is_err(),
+            "invalid ReleaseAssetPrefix rejected",
+        )?;
+    }
+
+    let mac_arm = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
+    let win_arm = PlatformInfo::new(OsKind::Windows, ArchKind::Aarch64);
+    let win_x64 = PlatformInfo::new(OsKind::Windows, ArchKind::X86_64);
+    let custom = PlatformInfo::from_os_and_arch("freebsd", "riscv64");
+    check(
+        mac_arm
+            .standard_search_dirs(&LanguageId::c())
+            .iter()
+            .any(|p| p == Path::new("/opt/homebrew/opt/llvm/bin"))
+            && mac_arm
+                .standard_search_dirs(&LanguageId::cpp())
+                .iter()
+                .any(|p| p == Path::new("/usr/local/opt/llvm/bin")),
+        "macOS C/C++ search dirs include Homebrew LLVM",
+    )?;
+    check(
+        win_arm
+            .release_platform_tokens()
+            .iter()
+            .any(|t| t == "windows-arm64")
+            && !win_x64
+                .release_platform_tokens()
+                .iter()
+                .any(|t| t == "windows-arm64")
+            && custom.release_platform_tokens() == vec!["freebsd-riscv64".to_string()],
+        "release_platform_tokens across Windows arm64/x86_64 and custom OS",
+    )
+}
+
+/// Tests `select_flavored_release_archive_asset_by` across unified, fallback, unprefixed, and miss cases.
+#[test]
+fn flavored_archive_matching() -> Result<()> {
+    let mac_arm = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
+    let pfx = ReleaseAssetPrefix::try_new("edgcpp+llvm+gcc")?;
+    let pfx_owned = ReleaseAssetPrefix::try_new("edgcpp+llvm")?;
+
+    let assets = vec![
+        ReleaseAssetName::try_new("edgcpp+llvm+gcc-v1.0.0-src.tar.gz")?,
+        ReleaseAssetName::try_new("edgcpp+llvm+gcc-source-macos-aarch64.tar.gz")?,
+        ReleaseAssetName::try_new("edgcpp+llvm+gcc-v1.0.0-macos-aarch64.tar.gz.sha256")?,
+        ReleaseAssetName::try_new("edgcpp+llvm-v1.0.0-linux-x86_64.tar.gz")?,
+        ReleaseAssetName::try_new("edgcpp+llvm-v1.0.0-macos-aarch64.tar.gz")?,
+        ReleaseAssetName::try_new("edgcpp+llvm+gcc-v1.0.0-macos-aarch64.tar.gz")?,
+    ];
+    let prefixes = vec![pfx, pfx_owned];
+    let tokens = vec![String::new(), "macos-aarch64".to_string()];
+    let hit_combo = select_flavored_release_archive_asset_by(
+        &assets,
+        |a| a,
+        &tokens,
+        &prefixes,
+        mac_arm.preferred_archive_formats(),
+    );
+    check(
+        hit_combo.map(|(a, f)| (a.as_str(), f))
+            == Some((
+                "edgcpp+llvm+gcc-v1.0.0-macos-aarch64.tar.gz",
+                ArchiveFormat::TarGz,
+            )),
+        "select_flavored_release_archive_asset_by prefers unified edgcpp+llvm+gcc archive",
+    )?;
+
+    let linux_tokens = vec![String::new(), "linux-x86_64".to_string()];
+    let hit_fallback = select_flavored_release_archive_asset_by(
+        &assets,
+        |a| a,
+        &linux_tokens,
+        &prefixes,
+        mac_arm.preferred_archive_formats(),
+    );
+    check(
+        hit_fallback.map(|(a, _)| a.as_str()) == Some("edgcpp+llvm-v1.0.0-linux-x86_64.tar.gz"),
+        "select_flavored_release_archive_asset_by falls back to second flavor prefix",
+    )?;
+
+    let unprefixed_hit = select_flavored_release_archive_asset_by(
+        &assets,
+        |a| a,
+        &tokens,
+        &[],
+        mac_arm.preferred_archive_formats(),
+    );
+    check(
+        unprefixed_hit.map(|(a, _)| a.as_str()) == Some("edgcpp+llvm-v1.0.0-macos-aarch64.tar.gz"),
+        "select_flavored_release_archive_asset_by empty prefixes branch",
+    )?;
+
+    let miss_tokens = vec![String::new(), "windows-arm64".to_string()];
+    check(
+        select_flavored_release_archive_asset_by(
+            &assets,
+            |a| a,
+            &miss_tokens,
+            &prefixes,
+            mac_arm.preferred_archive_formats(),
+        )
+        .is_none()
+            && select_flavored_release_archive_asset_by(
+                &assets,
+                |a| a,
+                &miss_tokens,
+                &[],
+                mac_arm.preferred_archive_formats(),
+            )
+            .is_none(),
+        "select_flavored_release_archive_asset_by returns None when no asset matches",
     )?;
 
     Ok(())

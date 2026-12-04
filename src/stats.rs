@@ -123,6 +123,65 @@ impl MetricSummary {
             outlier_count,
         }
     }
+
+    /// Combines two sequential phase summaries (`Stage 1 + Stage 2`) via additive means and quadrature uncertainty.
+    ///
+    /// # Arguments
+    ///
+    /// * `first` - Statistical summary of Stage 1.
+    /// * `second` - Statistical summary of Stage 2.
+    ///
+    /// # Returns
+    ///
+    /// Returns the combined additive [`MetricSummary`].
+    #[must_use]
+    pub fn combine_sum(first: &Self, second: &Self) -> Self {
+        let count = first.count.min(second.count);
+        let stddev = match (first.stddev, second.stddev) {
+            (Some(sd_a), Some(sd_b)) => Some(sd_a.hypot(sd_b)),
+            (Some(sd), None) | (None, Some(sd)) => Some(sd),
+            (None, None) => None,
+        };
+        Self {
+            count,
+            mean: first.mean + second.mean,
+            stddev,
+            median: first.median + second.median,
+            min: first.min + second.min,
+            max: first.max + second.max,
+            iqr: first.iqr.hypot(second.iqr),
+            outlier_count: first.outlier_count + second.outlier_count,
+        }
+    }
+
+    /// Combines two sequential memory-footprint summaries (`max(Stage 1, Stage 2)` peak RSS).
+    ///
+    /// # Arguments
+    ///
+    /// * `first` - Peak RSS summary of Stage 1.
+    /// * `second` - Peak RSS summary of Stage 2.
+    ///
+    /// # Returns
+    ///
+    /// Returns the dominant peak [`MetricSummary`].
+    #[must_use]
+    pub fn combine_max(first: &Self, second: &Self) -> Self {
+        let base = if first.mean >= second.mean {
+            *first
+        } else {
+            *second
+        };
+        Self {
+            count: first.count.min(second.count),
+            mean: first.mean.max(second.mean),
+            stddev: base.stddev,
+            median: first.median.max(second.median),
+            min: first.min.max(second.min),
+            max: first.max.max(second.max),
+            iqr: base.iqr,
+            outlier_count: base.outlier_count,
+        }
+    }
 }
 
 /// Evaluates linear-interpolated quantile `q` ($0.0 \le q \le 1.0$) over a non-empty sorted slice.
@@ -269,4 +328,80 @@ pub struct PhaseStats {
     pub instructions: Option<MetricSummary>,
     /// Measurement backend that produced these statistics.
     pub backend_used: BackendUsed,
+}
+
+/// Combines two optional [`MetricSummary`] values using `combiner` when both are present.
+///
+/// # Arguments
+///
+/// * `first` - Optional metric summary from Stage 1.
+/// * `second` - Optional metric summary from Stage 2.
+/// * `combiner` - Pure binary combiner (`combine_sum` or `combine_max`).
+///
+/// # Returns
+///
+/// Returns `Some(combined)` when at least one stage recorded the metric, or `None` when both are absent.
+fn combine_optional_metric(
+    first: Option<&MetricSummary>,
+    second: Option<&MetricSummary>,
+    combiner: fn(&MetricSummary, &MetricSummary) -> MetricSummary,
+) -> Option<MetricSummary> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(combiner(a, b)),
+        (Some(only), None) | (None, Some(only)) => Some(*only),
+        (None, None) => None,
+    }
+}
+
+impl PhaseStats {
+    /// Synthesizes end-to-end compilation statistics across two sequential pipeline stages (`Stage 1 + Stage 2`).
+    ///
+    /// Elapsed wall/CPU durations and hardware cycle/instruction counts sum in quadrature, whereas
+    /// `peak_rss_bytes` takes `max(Stage 1, Stage 2)` since the two stages run as sequential processes.
+    ///
+    /// # Arguments
+    ///
+    /// * `stage1` - Measured statistics of Stage 1 (e.g., EDG `.int.c`/`.int.cpp` emission).
+    /// * `stage2` - Measured statistics of Stage 2 (e.g., downstream Clang/GCC native compilation).
+    ///
+    /// # Returns
+    ///
+    /// Returns the combined end-to-end [`PhaseStats`].
+    #[must_use]
+    pub fn combine_sequential(stage1: &Self, stage2: &Self) -> Self {
+        Self {
+            wall_time_s: MetricSummary::combine_sum(&stage1.wall_time_s, &stage2.wall_time_s),
+            cpu_time_s: combine_optional_metric(
+                stage1.cpu_time_s.as_ref(),
+                stage2.cpu_time_s.as_ref(),
+                MetricSummary::combine_sum,
+            ),
+            user_time_s: combine_optional_metric(
+                stage1.user_time_s.as_ref(),
+                stage2.user_time_s.as_ref(),
+                MetricSummary::combine_sum,
+            ),
+            system_time_s: combine_optional_metric(
+                stage1.system_time_s.as_ref(),
+                stage2.system_time_s.as_ref(),
+                MetricSummary::combine_sum,
+            ),
+            peak_rss_bytes: combine_optional_metric(
+                stage1.peak_rss_bytes.as_ref(),
+                stage2.peak_rss_bytes.as_ref(),
+                MetricSummary::combine_max,
+            ),
+            cpu_cycles: combine_optional_metric(
+                stage1.cpu_cycles.as_ref(),
+                stage2.cpu_cycles.as_ref(),
+                MetricSummary::combine_sum,
+            ),
+            instructions: combine_optional_metric(
+                stage1.instructions.as_ref(),
+                stage2.instructions.as_ref(),
+                MetricSummary::combine_sum,
+            ),
+            backend_used: stage1.backend_used.clone(),
+        }
+    }
 }

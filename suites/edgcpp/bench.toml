@@ -1,0 +1,61 @@
+[suite]
+name = "edgcpp-multibackend-shootout"
+benchmarks_dir = "benchmarks"
+profile = "release"
+backend = "auto"
+warmup_runs = 1
+min_runs = 11
+min_time_seconds = 1.0
+verification = "verify-output"
+
+# Dedicated C11 / C++17 / C++20 `(Frontend x Backend)` benchmark suite for
+# evaluating `SamuelMarks/edgcpp-compiler` (`edgcpp-compiler-multibackend`):
+#   - Axis 1 (Same Frontend = EDG, Varying Backend):
+#       `edg-llvm` / `edgxx-llvm` vs `edg-gcc` / `edgxx-gcc`
+#       vs `edg-c-clang` / `edg-c-gcc` (.int.c) vs `edgxx-cp-clangxx` / `edgxx-cp-gxx` (.int.cpp)
+#   - Axis 2 (Same Optimizer = LLVM or GCC, Varying Frontend):
+#       `edg-llvm` vs `clang`, `edgxx-llvm` vs `clangxx`,
+#       `edg-gcc` vs `gcc`, `edgxx-gcc` vs `gxx`
+#   - Axis 3 (Compile-Only & Pure Frontend `-fsyntax-only`):
+#       `tu_c11_amalgamation`, `tu_cpp20_stl_headers`, and `fe_syntax_cpp20`
+#   - Axis 4 (Internal EDG `--timing` Phase Split):
+#       Captures `Front end time` vs `Back end time` CPU/elapsed seconds
+#
+# Local WiP discovery example:
+#   cbench verify --config suites/edgcpp/bench.toml --sibling-root /Volumes/external_repos
+#   cbench run    --config suites/edgcpp/bench.toml --sibling-root /Volumes/external_repos --profile release
+
+[tests.c_struct_alias_engine]
+kind = "executable"
+
+[tests.cpp_eh_raii_fastpath]
+kind = "executable"
+# Mode-D unified `cpfe` builds disable `DO_FULL_PORTABLE_EH_LOWERING` on `--backend=c`
+# in favor of native DWARF unwinding; C++ legacy source-to-source comparison uses `cp_gen_be`.
+skip_compilers = ["edgxx-c-clang", "edgxx-c-gcc"]
+
+[tests.cpp_eh_diamond_unwind]
+kind = "executable"
+skip_compilers = ["edgxx-c-clang", "edgxx-c-gcc"]
+
+[tests.cpp20_coro_halo]
+kind = "executable"
+# ISO C intermediate output (`.int.c`) has no C++20 `<coroutine>` intrinsic representation.
+skip_compilers = ["edgxx-c-clang", "edgxx-c-gcc"]
+
+[tests.cpp20_coro_symmetric_task]
+kind = "executable"
+skip_compilers = ["edgxx-c-clang", "edgxx-c-gcc"]
+
+[tests.cpp17_crtp_templates]
+kind = "executable"
+
+[tests.tu_c11_amalgamation]
+kind = "object_compile_only"
+
+[tests.tu_cpp20_stl_headers]
+kind = "object_compile_only"
+skip_compilers = ["edgxx-c-clang", "edgxx-c-gcc"]
+
+[tests.fe_syntax_cpp20]
+kind = "frontend_syntax_only"

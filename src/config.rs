@@ -4,7 +4,7 @@
 //! (`benchmarks/<lang>/<test_name>.<ext>`) benchmark directory layouts, merging explicit
 //! overrides and custom compilers from `bench.toml`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -15,9 +15,9 @@ use crate::io::{DirEntryInfo, FileSystem};
 use crate::model::{BenchmarkSuite, BenchmarkTest, CompilerSpec, OutputExpectation, StdoutMatcher};
 use crate::toolchain::DiscoveryConfig;
 use crate::types::{
-    BackendSelection, ChecksumPolicy, CommandArg, DurationSeconds, ExitStatusCode, LanguageId,
-    NetworkPolicy, OptimizationProfile, ResolutionPolicy, RunCount, SuiteName,
-    TargetBuildProfilePreference, TestName, VerificationPolicy, WarmupCount,
+    BackendSelection, ChecksumPolicy, CommandArg, CompilerId, DurationSeconds, ExitStatusCode,
+    LanguageId, NetworkPolicy, OptimizationProfile, ResolutionPolicy, RunCount, SuiteName,
+    TargetBuildProfilePreference, TestKind, TestName, VerificationPolicy, WarmupCount,
 };
 
 /// Default minimum benchmark duration (`3.0` seconds, matching `hyperfine`).
@@ -193,6 +193,9 @@ impl Default for SuiteManifestSection {
 /// `[tests.<name>]` table entry inside `bench.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TestManifestEntry {
+    /// Optional test lifecycle kind (`"executable"`, `"object_compile_only"`, `"frontend_syntax_only"`).
+    #[serde(default)]
+    pub kind: TestKind,
     /// Optional runtime arguments passed to every implementation of this test.
     #[serde(default)]
     pub args: Vec<CommandArg>,
@@ -214,6 +217,9 @@ pub struct TestManifestEntry {
     /// Optional per-language output expectation overrides.
     #[serde(default)]
     pub language_expectations: BTreeMap<LanguageId, OutputExpectation>,
+    /// Optional compiler IDs excluded from running this test.
+    #[serde(default)]
+    pub skip_compilers: BTreeSet<CompilerId>,
 }
 
 /// Fully resolved benchmark suite and default run parameters loaded from `bench.toml`.
@@ -545,6 +551,9 @@ fn merge_manifest_tests(
             .entry(test_name.clone())
             .or_insert_with(|| BenchmarkTest::new(test_name));
 
+        if entry.kind != TestKind::Executable {
+            test.kind = entry.kind;
+        }
         if !entry.args.is_empty() {
             test.program_args = entry.args;
         }
@@ -568,5 +577,6 @@ fn merge_manifest_tests(
         for (lang, lang_exp) in entry.language_expectations {
             test.language_expectations.insert(lang, lang_exp);
         }
+        test.skip_compilers.extend(entry.skip_compilers);
     }
 }

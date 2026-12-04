@@ -15,7 +15,7 @@ use compiler_benchmarks::{
     Error, InventorySummaryDocument, InventorySummaryEntry, LanguageId, MetricSummary,
     MultiPlatformBenchmarkReport, OptimizationProfile, OverwritePolicy, PhaseStats, ProbeOutcome,
     RelativeComparison, ReleaseTag, ReportFormat, Result, RunScope, SampleCount, SpeedupRatio,
-    SuiteName, TestName, TestReportGroup, build_sha256_manifest, scaffold_suite,
+    SuiteName, TestKind, TestName, TestReportGroup, build_sha256_manifest, scaffold_suite,
 };
 
 /// Fallible assertion helper returning [`Error::ConfigValidation`] on failure.
@@ -115,6 +115,7 @@ fn build_ocaml_fixture() -> Result<(InstalledCompilerSummary, CompilerBenchmarkR
         executable: PathBuf::from("/usr/bin/ocamlopt"),
         version: ocaml_ver.clone(),
         origin: CompilerSourceOrigin::SystemPath,
+        taxonomy: None,
     };
     let record = CompilerBenchmarkRecord {
         compiler_id: ocaml_id,
@@ -122,9 +123,11 @@ fn build_ocaml_fixture() -> Result<(InstalledCompilerSummary, CompilerBenchmarkR
         compiler_version: ocaml_ver,
         compiler_origin: CompilerOriginKind::SystemPath,
         language: LanguageId::ocaml(),
+        taxonomy: None,
         profile: OptimizationProfile::Release,
         verified: true,
         artifact_size_bytes: Some(ByteSize::new(32_768)),
+        intermediate_size_bytes: None,
         compile_stats: Some(PhaseStats {
             wall_time_s: sample_summary(0.05, Some(0.002), 0)?,
             cpu_time_s: None,
@@ -135,6 +138,9 @@ fn build_ocaml_fixture() -> Result<(InstalledCompilerSummary, CompilerBenchmarkR
             instructions: Some(sample_summary(200_000.0, None, 0)?),
             backend_used: BackendUsed::Native,
         }),
+        stage1_compile_stats: None,
+        stage2_compile_stats: None,
+        edg_phase_breakdown: None,
         execution_stats: Some(PhaseStats {
             wall_time_s: sample_summary(0.0015, Some(0.0001), 0)?,
             cpu_time_s: None,
@@ -161,6 +167,10 @@ fn build_ocaml_fixture() -> Result<(InstalledCompilerSummary, CompilerBenchmarkR
             ratio: SpeedupRatio::UNIT,
             uncertainty: Some(0.08),
         }),
+        relative_compile_within_frontend: None,
+        relative_compile_within_optimizer: None,
+        relative_exec_within_frontend: None,
+        relative_exec_within_optimizer: None,
     };
     Ok((summary, record))
 }
@@ -186,82 +196,7 @@ fn build_platform_fixture(os: &str, arch: &str, include_extras: bool) -> Result<
     let mut records = vec![ocaml_rec];
 
     if include_extras {
-        let cob_id = CompilerId::try_new("gnucobol")?;
-        let cob_name = CompilerDisplayName::try_new("GnuCOBOL")?;
-        let cob_ver = DetectedVersion::try_from_probe_output("cobc 3.2.0")?;
-        compilers.push(InstalledCompilerSummary {
-            id: cob_id.clone(),
-            name: cob_name.clone(),
-            language: LanguageId::cobol(),
-            executable: PathBuf::from("/usr/bin/cobc"),
-            version: cob_ver.clone(),
-            origin: CompilerSourceOrigin::SystemPath,
-        });
-        records.push(CompilerBenchmarkRecord {
-            compiler_id: cob_id,
-            compiler_name: cob_name,
-            compiler_version: cob_ver,
-            compiler_origin: CompilerOriginKind::SystemPath,
-            language: LanguageId::cobol(),
-            profile: OptimizationProfile::Release,
-            verified: true,
-            artifact_size_bytes: None,
-            compile_stats: Some(PhaseStats {
-                wall_time_s: sample_summary(0.08, None, 0)?,
-                cpu_time_s: None,
-                user_time_s: None,
-                system_time_s: None,
-                peak_rss_bytes: None,
-                cpu_cycles: None,
-                instructions: None,
-                backend_used: BackendUsed::Native,
-            }),
-            execution_stats: Some(PhaseStats {
-                wall_time_s: sample_summary(0.0030, None, 1)?,
-                cpu_time_s: None,
-                user_time_s: None,
-                system_time_s: None,
-                peak_rss_bytes: None,
-                cpu_cycles: None,
-                instructions: None,
-                backend_used: BackendUsed::Native,
-            }),
-            relative_compile_within_language: None,
-            relative_compile_overall: None,
-            relative_exec_within_language: Some(RelativeComparison {
-                ratio: SpeedupRatio::UNIT,
-                uncertainty: None,
-            }),
-            relative_exec_overall: Some(RelativeComparison {
-                ratio: SpeedupRatio::try_new(2.0)?,
-                uncertainty: None,
-            }),
-        });
-        records.push(CompilerBenchmarkRecord {
-            compiler_id: CompilerId::try_new("gnu-r")?,
-            compiler_name: CompilerDisplayName::try_new("GNU R")?,
-            compiler_version: DetectedVersion::try_from_probe_output("R 4.4.1")?,
-            compiler_origin: CompilerOriginKind::SystemPath,
-            language: LanguageId::r(),
-            profile: OptimizationProfile::Release,
-            verified: false,
-            artifact_size_bytes: None,
-            compile_stats: None,
-            execution_stats: Some(PhaseStats {
-                wall_time_s: sample_summary(0.020, None, 0)?,
-                cpu_time_s: None,
-                user_time_s: None,
-                system_time_s: None,
-                peak_rss_bytes: None,
-                cpu_cycles: None,
-                instructions: None,
-                backend_used: BackendUsed::Native,
-            }),
-            relative_compile_within_language: None,
-            relative_compile_overall: None,
-            relative_exec_within_language: None,
-            relative_exec_overall: None,
-        });
+        append_extra_platform_records(&mut compilers, &mut records)?;
     }
 
     Ok(BenchmarkReport {
@@ -277,9 +212,122 @@ fn build_platform_fixture(os: &str, arch: &str, include_extras: bool) -> Result<
         compilers,
         tests: vec![TestReportGroup {
             test_name: TestName::try_new("fibonacci")?,
+            test_kind: TestKind::Executable,
             records,
         }],
     })
+}
+
+/// Appends `gnucobol` and `gnu-r` fixture records onto `compilers` and `records`.
+///
+/// # Arguments
+///
+/// * `compilers` - Installed compiler summary vector.
+/// * `records` - Benchmark record vector.
+///
+/// # Errors
+///
+/// Returns [`Error`] if strong-type construction fails.
+fn append_extra_platform_records(
+    compilers: &mut Vec<InstalledCompilerSummary>,
+    records: &mut Vec<CompilerBenchmarkRecord>,
+) -> Result<()> {
+    let cob_id = CompilerId::try_new("gnucobol")?;
+    let cob_name = CompilerDisplayName::try_new("GnuCOBOL")?;
+    let cob_ver = DetectedVersion::try_from_probe_output("cobc 3.2.0")?;
+    compilers.push(InstalledCompilerSummary {
+        id: cob_id.clone(),
+        name: cob_name.clone(),
+        language: LanguageId::cobol(),
+        executable: PathBuf::from("/usr/bin/cobc"),
+        version: cob_ver.clone(),
+        origin: CompilerSourceOrigin::SystemPath,
+        taxonomy: None,
+    });
+    records.push(CompilerBenchmarkRecord {
+        compiler_id: cob_id,
+        compiler_name: cob_name,
+        compiler_version: cob_ver,
+        compiler_origin: CompilerOriginKind::SystemPath,
+        language: LanguageId::cobol(),
+        taxonomy: None,
+        profile: OptimizationProfile::Release,
+        verified: true,
+        artifact_size_bytes: None,
+        intermediate_size_bytes: None,
+        compile_stats: Some(PhaseStats {
+            wall_time_s: sample_summary(0.08, None, 0)?,
+            cpu_time_s: None,
+            user_time_s: None,
+            system_time_s: None,
+            peak_rss_bytes: None,
+            cpu_cycles: None,
+            instructions: None,
+            backend_used: BackendUsed::Native,
+        }),
+        stage1_compile_stats: None,
+        stage2_compile_stats: None,
+        edg_phase_breakdown: None,
+        execution_stats: Some(PhaseStats {
+            wall_time_s: sample_summary(0.0030, None, 1)?,
+            cpu_time_s: None,
+            user_time_s: None,
+            system_time_s: None,
+            peak_rss_bytes: None,
+            cpu_cycles: None,
+            instructions: None,
+            backend_used: BackendUsed::Native,
+        }),
+        relative_compile_within_language: None,
+        relative_compile_overall: None,
+        relative_exec_within_language: Some(RelativeComparison {
+            ratio: SpeedupRatio::UNIT,
+            uncertainty: None,
+        }),
+        relative_exec_overall: Some(RelativeComparison {
+            ratio: SpeedupRatio::try_new(2.0)?,
+            uncertainty: None,
+        }),
+        relative_compile_within_frontend: None,
+        relative_compile_within_optimizer: None,
+        relative_exec_within_frontend: None,
+        relative_exec_within_optimizer: None,
+    });
+    records.push(CompilerBenchmarkRecord {
+        compiler_id: CompilerId::try_new("gnu-r")?,
+        compiler_name: CompilerDisplayName::try_new("GNU R")?,
+        compiler_version: DetectedVersion::try_from_probe_output("R 4.4.1")?,
+        compiler_origin: CompilerOriginKind::SystemPath,
+        language: LanguageId::r(),
+        taxonomy: None,
+        profile: OptimizationProfile::Release,
+        verified: false,
+        artifact_size_bytes: None,
+        intermediate_size_bytes: None,
+        compile_stats: None,
+        stage1_compile_stats: None,
+        stage2_compile_stats: None,
+        edg_phase_breakdown: None,
+        execution_stats: Some(PhaseStats {
+            wall_time_s: sample_summary(0.020, None, 0)?,
+            cpu_time_s: None,
+            user_time_s: None,
+            system_time_s: None,
+            peak_rss_bytes: None,
+            cpu_cycles: None,
+            instructions: None,
+            backend_used: BackendUsed::Native,
+        }),
+        relative_compile_within_language: None,
+        relative_compile_overall: None,
+        relative_exec_within_language: None,
+        relative_exec_overall: None,
+        relative_compile_within_frontend: None,
+        relative_compile_within_optimizer: None,
+        relative_exec_within_frontend: None,
+        relative_exec_within_optimizer: None,
+    });
+    Ok(())
 }
 
 /// Builds sample inventory documents for Windows (`rook` installed, `coblang` missing) and Linux.
@@ -305,6 +353,7 @@ fn build_inventory_fixtures() -> Result<Vec<InventorySummaryDocument>> {
                     outcome: ProbeOutcome::Installed {
                         executable: PathBuf::from(r"C:\rook\rook.exe"),
                         runtime_executable: None,
+                        downstream_executable: None,
                         version: DetectedVersion::try_from_probe_output("rook 0.1.0")?,
                         origin: Box::new(CompilerSourceOrigin::SystemPath),
                         extra_compile_args: Vec::new(),
@@ -461,15 +510,24 @@ fn multi_platform_edge_cases_verify_only_and_empty_tables() -> Result<()> {
         compiler_version: DetectedVersion::try_from_probe_output("rook 0.1.0")?,
         compiler_origin: CompilerOriginKind::GithubRelease,
         language: LanguageId::r(),
+        taxonomy: None,
         profile: OptimizationProfile::Default,
         verified: true,
         artifact_size_bytes: Some(ByteSize::new(512)),
+        intermediate_size_bytes: None,
         compile_stats: None,
+        stage1_compile_stats: None,
+        stage2_compile_stats: None,
+        edg_phase_breakdown: None,
         execution_stats: None,
         relative_compile_within_language: None,
         relative_compile_overall: None,
         relative_exec_within_language: None,
         relative_exec_overall: None,
+        relative_compile_within_frontend: None,
+        relative_compile_within_optimizer: None,
+        relative_exec_within_frontend: None,
+        relative_exec_within_optimizer: None,
     };
     let mut skipped_rec = verify_rec_ok.clone();
     skipped_rec.compiler_id = CompilerId::try_new("gnu-r")?;
@@ -478,6 +536,7 @@ fn multi_platform_edge_cases_verify_only_and_empty_tables() -> Result<()> {
 
     empty_rep.tests.push(TestReportGroup {
         test_name: TestName::try_new("collatz")?,
+        test_kind: TestKind::Executable,
         records: vec![verify_rec_ok.clone(), skipped_rec],
     });
     let mut second_plat = BenchmarkReport {
@@ -493,6 +552,7 @@ fn multi_platform_edge_cases_verify_only_and_empty_tables() -> Result<()> {
         compilers: Vec::new(),
         tests: vec![TestReportGroup {
             test_name: TestName::try_new("fibonacci")?,
+            test_kind: TestKind::Executable,
             records: vec![CompilerBenchmarkRecord {
                 artifact_size_bytes: None,
                 ..verify_rec_ok.clone()
@@ -501,6 +561,7 @@ fn multi_platform_edge_cases_verify_only_and_empty_tables() -> Result<()> {
     };
     empty_rep.tests.push(TestReportGroup {
         test_name: TestName::try_new("fibonacci")?,
+        test_kind: TestKind::Executable,
         records: vec![verify_rec_ok],
     });
     second_plat.compilers = Vec::new();

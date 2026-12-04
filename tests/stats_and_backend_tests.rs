@@ -14,10 +14,10 @@ use compiler_benchmarks::process::{
     CommandOutput, CommandSpec, MockProcessRunner, MockSystemProbe, OsProcessRunner, OsSystemProbe,
     TimedRunSample,
 };
-use compiler_benchmarks::stats::{BackendUsed, MetricSummary, RelativeComparison};
+use compiler_benchmarks::stats::{BackendUsed, MetricSummary, PhaseStats, RelativeComparison};
 use compiler_benchmarks::types::{
     BackendSelection, ByteSize, CommandArg, DetectedVersion, DurationSeconds, ExitStatusCode,
-    RunCount, WarmupCount,
+    RunCount, SampleCount, WarmupCount,
 };
 use compiler_benchmarks::{Error, Result};
 
@@ -525,6 +525,110 @@ fn backend_resolution_policies() -> Result<()> {
         )
         .is_ok(),
         "Auto selects HyperfineBackend when hyperfine probe succeeds",
+    )?;
+
+    Ok(())
+}
+
+/// Tests [`MetricSummary::combine_sum`], [`MetricSummary::combine_max`], and [`PhaseStats::combine_sequential`].
+#[test]
+fn metric_summary_and_phase_stats_sequential_combination() -> Result<()> {
+    let s_multi_a = MetricSummary::from_samples("stage1", &[0.10, 0.12, 0.14])?;
+    let s_multi_b = MetricSummary::from_samples("stage2", &[0.20, 0.22])?;
+    let s_single_a = MetricSummary::from_samples("s1_one", &[0.05])?;
+    let s_single_b = MetricSummary::from_samples("s2_one", &[0.15])?;
+
+    let sum_both_sd = MetricSummary::combine_sum(&s_multi_a, &s_multi_b);
+    let sum_left_sd = MetricSummary::combine_sum(&s_multi_a, &s_single_b);
+    let sum_right_sd = MetricSummary::combine_sum(&s_single_a, &s_multi_b);
+    let sum_no_sd = MetricSummary::combine_sum(&s_single_a, &s_single_b);
+    check(
+        (sum_both_sd.mean - 0.33).abs() < 1e-9
+            && sum_both_sd.stddev.is_some()
+            && sum_both_sd.count == SampleCount::try_new(2)?
+            && sum_left_sd.stddev == s_multi_a.stddev
+            && sum_right_sd.stddev == s_multi_b.stddev
+            && sum_no_sd.stddev.is_none(),
+        "MetricSummary::combine_sum covers all 4 stddev combinations",
+    )?;
+
+    let rss_hi = MetricSummary::from_samples("rss_hi", &[32_000_000.0, 34_000_000.0])?;
+    let rss_lo = MetricSummary::from_samples("rss_lo", &[8_000_000.0, 9_000_000.0])?;
+    let max_hi_first = MetricSummary::combine_max(&rss_hi, &rss_lo);
+    let max_lo_first = MetricSummary::combine_max(&rss_lo, &rss_hi);
+    check(
+        (max_hi_first.mean - rss_hi.mean).abs() < 1e-6
+            && (max_lo_first.mean - rss_hi.mean).abs() < 1e-6
+            && (max_lo_first.min - rss_hi.min).abs() < 1e-6
+            && (max_lo_first.max - rss_hi.max).abs() < 1e-6,
+        "MetricSummary::combine_max covers first >= second and first < second",
+    )?;
+
+    let stage1 = PhaseStats {
+        wall_time_s: s_multi_a,
+        cpu_time_s: Some(s_multi_a),
+        user_time_s: Some(s_multi_a),
+        system_time_s: None,
+        peak_rss_bytes: Some(rss_lo),
+        cpu_cycles: None,
+        instructions: Some(s_single_a),
+        backend_used: BackendUsed::Native,
+    };
+    let stage2 = PhaseStats {
+        wall_time_s: s_multi_b,
+        cpu_time_s: Some(s_multi_b),
+        user_time_s: None,
+        system_time_s: Some(s_multi_b),
+        peak_rss_bytes: Some(rss_hi),
+        cpu_cycles: None,
+        instructions: None,
+        backend_used: BackendUsed::Native,
+    };
+    let combined = PhaseStats::combine_sequential(&stage1, &stage2);
+    let rss_left_only = PhaseStats::combine_sequential(
+        &PhaseStats {
+            peak_rss_bytes: Some(rss_hi),
+            ..stage1.clone()
+        },
+        &PhaseStats {
+            peak_rss_bytes: None,
+            ..stage2.clone()
+        },
+    );
+    let rss_right_only = PhaseStats::combine_sequential(
+        &PhaseStats {
+            peak_rss_bytes: None,
+            ..stage1
+        },
+        &PhaseStats {
+            peak_rss_bytes: Some(rss_hi),
+            ..stage2.clone()
+        },
+    );
+    let rss_neither = PhaseStats::combine_sequential(
+        &PhaseStats {
+            peak_rss_bytes: None,
+            ..stage2.clone()
+        },
+        &PhaseStats {
+            peak_rss_bytes: None,
+            ..stage2
+        },
+    );
+    check(
+        combined.cpu_time_s.is_some()
+            && combined.user_time_s.is_some()
+            && combined.system_time_s.is_some()
+            && combined.cpu_cycles.is_none()
+            && combined.instructions.is_some()
+            && combined
+                .peak_rss_bytes
+                .as_ref()
+                .is_some_and(|r| (r.mean - rss_hi.mean).abs() < 1e-6)
+            && rss_left_only.peak_rss_bytes.is_some()
+            && rss_right_only.peak_rss_bytes.is_some()
+            && rss_neither.peak_rss_bytes.is_none(),
+        "PhaseStats::combine_sequential covers all optional metric arms",
     )?;
 
     Ok(())

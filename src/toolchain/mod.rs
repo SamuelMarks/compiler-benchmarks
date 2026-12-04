@@ -31,11 +31,11 @@ use crate::toolchain::sibling::{SiblingProbeOutcome, probe_sibling_wip};
 use crate::types::{
     BinaryName, CacheRefreshPolicy, ChecksumPolicy, CommandArg, CompilerId, CompilerOriginKind,
     DetectedVersion, EnvVarName, EnvVarValue, GitWorktreeState, GithubRepoSlug, LanguageId,
-    NetworkPolicy, OptimizationProfile, ReleaseAssetName, ReleaseTag, ResolutionPolicy,
-    SiblingDirName, TargetBuildProfilePreference,
+    NetworkPolicy, OptimizationProfile, ReleaseAssetName, ReleaseAssetPrefix, ReleaseTag,
+    ResolutionPolicy, SiblingBuildSystem, SiblingDirName, TargetBuildProfilePreference,
 };
 
-/// Companion runtime or standard-library directory layout required alongside a compiler binary.
+/// Companion runtime, backend capability, or standard-library layout required alongside a compiler binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompanionLayout {
@@ -46,16 +46,46 @@ pub enum CompanionLayout {
     CoblangRuntimeLib,
     /// Requires `libolang_rt.a` and relocatable `stdlib/stdlib.ml` or `share/olang/stdlib/stdlib.ml` (`olang`).
     OlangToolchainTree,
+    /// Requires `cpfe --dump_configuration` to advertise `#define BACK_END_IS_LLVM_GEN_BE 1`.
+    EdgLlvmBackend,
+    /// Requires `#define BACK_END_IS_GCC_GEN_BE 1`, `libedg_gcc_eh_rt.a`, and loadable `libgccjit` (`EDG_LIBGCCJIT_PATH`).
+    EdgGccBackend,
+    /// Requires `cpfe --dump_configuration` to advertise `#define BACK_END_IS_C_GEN_BE 1`.
+    EdgCBackend,
+    /// Resolves `cpfe-cp` (`cp_gen_be`) and injects discovered host C++ `--sys_include <dir>` search paths.
+    EdgCpBackend,
+}
+
+/// Bundled OS/mock boundary references used when validating [`CompanionLayout`] requirements.
+#[derive(Debug, Clone, Copy)]
+pub struct CompanionCheckContext<'a> {
+    /// Filesystem implementation.
+    pub fs: &'a dyn FileSystem,
+    /// Executable locator and `--dump_configuration` / `-v` probe implementation.
+    pub probe: &'a dyn SystemProbe,
+    /// Environment variable lookup (`EDG_LIBGCCJIT_PATH`, etc.).
+    pub env: &'a dyn EnvLookup,
+    /// Target OS and CPU architecture descriptor.
+    pub platform: &'a PlatformInfo,
 }
 
 /// Declarative source coordinates for a maintained compiler resolved via `../<dir>` or GitHub Releases.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaintainedSourceSpec {
-    /// Sibling directory name probed under `..` (e.g., `"rook"` -> `../rook`).
+    /// Primary sibling directory name probed under `..` (e.g., `"rook"` -> `../rook`).
     pub sibling_dir: SiblingDirName,
+    /// Additional sibling directory aliases probed under `..` (e.g., `"edgcpp-compiler"`).
+    #[serde(default)]
+    pub sibling_dir_aliases: Vec<SiblingDirName>,
     /// Upstream GitHub `owner/repo` hosting tagged binary releases (e.g., `"SamuelMarks/rook"`).
     pub github_repo: GithubRepoSlug,
-    /// Required companion runtime/stdlib layout.
+    /// Build-tree convention probed in local sibling checkouts (`CargoWorkspace` or `EdgCmake`).
+    #[serde(default)]
+    pub build_system: SiblingBuildSystem,
+    /// Optional ordered filename prefixes selecting among multi-flavor release archives (e.g., `"edgcpp+llvm+gcc"`).
+    #[serde(default)]
+    pub asset_prefixes: Vec<ReleaseAssetPrefix>,
+    /// Required companion runtime/stdlib/backend layout.
     #[serde(default)]
     pub companion_layout: CompanionLayout,
     /// Guard flag rejecting forbidden `build_from_source = true` configurations in `bench.toml`.
@@ -77,7 +107,7 @@ impl MaintainedSourceSpec {
     ///
     /// # Arguments
     ///
-    /// * `sibling_dir` - Sibling directory name probed under `..`.
+    /// * `sibling_dir` - Primary sibling directory name probed under `..`.
     /// * `github_repo` - Upstream GitHub `owner/repo` hosting pre-built binary releases.
     /// * `companion_layout` - Required companion runtime/stdlib layout.
     ///
@@ -92,13 +122,61 @@ impl MaintainedSourceSpec {
     ) -> Self {
         Self {
             sibling_dir,
+            sibling_dir_aliases: Vec::new(),
             github_repo,
+            build_system: SiblingBuildSystem::CargoWorkspace,
+            asset_prefixes: Vec::new(),
             companion_layout,
             build_from_source: false,
             tarball_url: None,
             zipball_url: None,
             build_command: None,
         }
+    }
+
+    /// Appends an alternate sibling directory alias searched alongside `sibling_dir`.
+    ///
+    /// # Arguments
+    ///
+    /// * `alias` - Alternate repository directory name under `sibling_roots`.
+    ///
+    /// # Returns
+    ///
+    /// Returns the updated [`MaintainedSourceSpec`].
+    #[must_use]
+    pub fn with_sibling_alias(mut self, alias: SiblingDirName) -> Self {
+        self.sibling_dir_aliases.push(alias);
+        self
+    }
+
+    /// Sets the [`SiblingBuildSystem`] (`CargoWorkspace` or `EdgCmake`) on `self`.
+    ///
+    /// # Arguments
+    ///
+    /// * `build_system` - Sibling build-tree layout convention.
+    ///
+    /// # Returns
+    ///
+    /// Returns the updated [`MaintainedSourceSpec`].
+    #[must_use]
+    pub const fn with_build_system(mut self, build_system: SiblingBuildSystem) -> Self {
+        self.build_system = build_system;
+        self
+    }
+
+    /// Sets ordered [`ReleaseAssetPrefix`] flavor preferences for GitHub Release selection.
+    ///
+    /// # Arguments
+    ///
+    /// * `prefixes` - Ordered release archive flavor prefixes (e.g., `["edgcpp+llvm+gcc", "edgcpp+llvm"]`).
+    ///
+    /// # Returns
+    ///
+    /// Returns the updated [`MaintainedSourceSpec`].
+    #[must_use]
+    pub fn with_asset_prefixes(mut self, prefixes: Vec<ReleaseAssetPrefix>) -> Self {
+        self.asset_prefixes = prefixes;
+        self
     }
 
     /// Rejects any configuration attempting to fetch source tarballs or run source build commands.
@@ -479,6 +557,13 @@ pub fn resolve_maintained_toolchain(
     let policy = ctx.discovery.resolution_policy;
     let mut tier_notes: Vec<String> = Vec::new();
 
+    let companion_ctx = CompanionCheckContext {
+        fs: ctx.fs,
+        probe: ctx.probe,
+        env: ctx.env,
+        platform: ctx.platform,
+    };
+
     if matches!(
         policy,
         ResolutionPolicy::SiblingFirstThenGithub | ResolutionPolicy::SiblingOnly
@@ -489,8 +574,7 @@ pub fn resolve_maintained_toolchain(
             source,
             &ctx.discovery.sibling_roots,
             ctx.discovery.profile_preference,
-            ctx.fs,
-            ctx.platform,
+            companion_ctx,
         ) {
             SiblingProbeOutcome::Found(hit) => return Ok(*hit),
             SiblingProbeOutcome::Missed { reason } => {
@@ -509,23 +593,16 @@ pub fn resolve_maintained_toolchain(
         policy,
         ResolutionPolicy::SiblingFirstThenGithub | ResolutionPolicy::SystemPathOnly
     ) {
-        let extra_dirs = ctx.platform.standard_search_dirs(language);
-        for candidate in binaries {
-            if let Some(exe_path) = ctx
-                .probe
-                .find_executable(candidate, &extra_dirs, ctx.platform)
-            {
-                let fallback_ver = DetectedVersion::from_sanitized(candidate.as_str());
-                return Ok(ResolvedToolchain {
-                    executable: exe_path,
-                    provenance_version: fallback_ver,
-                    origin: CompilerSourceOrigin::SystemPath,
-                    extra_compile_args: Vec::new(),
-                    extra_env: BTreeMap::new(),
-                });
-            }
+        match probe_maintained_on_system_path(
+            compiler_id,
+            language,
+            binaries,
+            source.companion_layout,
+            companion_ctx,
+        ) {
+            Ok(hit) => return Ok(hit),
+            Err(path_msg) => tier_notes.push(path_msg),
         }
-        tier_notes.push(format!("system PATH {binaries:?}: not found"));
         if policy == ResolutionPolicy::SystemPathOnly {
             return Err(tier_notes.join("; "));
         }
@@ -544,6 +621,8 @@ pub fn resolve_maintained_toolchain(
         cache_refresh: ctx.discovery.cache_refresh,
         checksum_policy: ctx.discovery.checksum_policy,
         fs: ctx.fs,
+        probe: ctx.probe,
+        env: ctx.env,
         http: ctx.http,
         extractor: ctx.extractor,
         platform: ctx.platform,
@@ -557,41 +636,434 @@ pub fn resolve_maintained_toolchain(
     }
 }
 
-/// Validates companion runtime/stdlib files for `layout` and builds required compiler flags and env vars.
+/// Probes `PATH` and standard OS installation directories for a maintained compiler and its companion layout.
+///
+/// # Arguments
+///
+/// * `compiler_id` - Compiler identifier reported on failure.
+/// * `language` - Language identifier selecting OS search directories.
+/// * `binaries` - Candidate executable names.
+/// * `layout` - Companion runtime or backend macro requirement.
+/// * `ctx` - Bundled filesystem, probe, environment, and platform references.
+///
+/// # Returns
+///
+/// Returns `Ok(ResolvedToolchain)` with [`CompilerSourceOrigin::SystemPath`] on hit, or `Err(path_msg)` on miss.
+fn probe_maintained_on_system_path(
+    compiler_id: &CompilerId,
+    language: &LanguageId,
+    binaries: &[BinaryName],
+    layout: CompanionLayout,
+    ctx: CompanionCheckContext<'_>,
+) -> Result<ResolvedToolchain, String> {
+    let extra_dirs = ctx.platform.standard_search_dirs(language);
+    let mut path_miss_detail: Option<String> = None;
+    for candidate in binaries {
+        if let Some(exe_path) = ctx
+            .probe
+            .find_executable(candidate, &extra_dirs, ctx.platform)
+        {
+            let install_root = exe_path
+                .parent()
+                .and_then(Path::parent)
+                .unwrap_or_else(|| Path::new("."));
+            match resolve_companion_artifacts(compiler_id, layout, &exe_path, install_root, ctx) {
+                Ok((extra_compile_args, extra_env)) => {
+                    let fallback_ver = DetectedVersion::from_sanitized(candidate.as_str());
+                    return Ok(ResolvedToolchain {
+                        executable: exe_path,
+                        provenance_version: fallback_ver,
+                        origin: CompilerSourceOrigin::SystemPath,
+                        extra_compile_args,
+                        extra_env,
+                    });
+                }
+                Err(reason) => {
+                    path_miss_detail = Some(reason);
+                }
+            }
+        }
+    }
+    Err(path_miss_detail.map_or_else(
+        || format!("system PATH {binaries:?}: not found"),
+        |detail| format!("system PATH {binaries:?}: {detail}"),
+    ))
+}
+
+/// Validates companion runtime/stdlib/backend files for `layout` and builds required compiler flags and env vars.
 ///
 /// # Arguments
 ///
 /// * `compiler_id` - Compiler identifier for diagnostics.
-/// * `layout` - Companion layout requirement (`StandaloneBinary`, `CoblangRuntimeLib`, `OlangToolchainTree`).
+/// * `layout` - Companion layout requirement (`StandaloneBinary`, `CoblangRuntimeLib`, `OlangToolchainTree`, `Edg*`).
 /// * `executable` - Resolved compiler binary path.
 /// * `install_root` - Sibling repo root or extracted release root directory.
-/// * `fs` - Filesystem implementation.
-/// * `platform` - Target platform descriptor.
+/// * `ctx` - Bundled filesystem, probe, environment, and platform references.
 ///
 /// # Returns
 ///
-/// Returns `Ok((extra_compile_args, extra_env))` when all required companion files are present.
+/// Returns `Ok((extra_compile_args, extra_env))` when all required companion capabilities and files are present.
 ///
 /// # Errors
 ///
-/// Returns a descriptive `String` reason if required runtime libraries or `stdlib` sources are missing.
+/// Returns a descriptive `String` reason if required runtime libraries, `stdlib` sources, or backend macros are missing.
 pub fn resolve_companion_artifacts(
     compiler_id: &CompilerId,
     layout: CompanionLayout,
     executable: &Path,
     install_root: &Path,
-    fs: &dyn FileSystem,
-    platform: &PlatformInfo,
+    ctx: CompanionCheckContext<'_>,
 ) -> Result<(Vec<CommandArg>, BTreeMap<EnvVarName, EnvVarValue>), String> {
     match layout {
         CompanionLayout::StandaloneBinary => Ok((Vec::new(), BTreeMap::new())),
         CompanionLayout::CoblangRuntimeLib => {
-            resolve_coblang_runtime(compiler_id, executable, install_root, fs, platform)
+            resolve_coblang_runtime(compiler_id, executable, install_root, ctx.fs, ctx.platform)
         }
         CompanionLayout::OlangToolchainTree => {
-            verify_olang_tree(compiler_id, executable, install_root, fs)
+            verify_olang_tree(compiler_id, executable, install_root, ctx.fs)
+        }
+        CompanionLayout::EdgLlvmBackend => {
+            verify_edg_dump_macro(
+                compiler_id,
+                executable,
+                "#define BACK_END_IS_LLVM_GEN_BE 1",
+                ctx.probe,
+            )?;
+            Ok((Vec::new(), BTreeMap::new()))
+        }
+        CompanionLayout::EdgCBackend => {
+            verify_edg_dump_macro(
+                compiler_id,
+                executable,
+                "#define BACK_END_IS_C_GEN_BE 1",
+                ctx.probe,
+            )?;
+            Ok((Vec::new(), BTreeMap::new()))
+        }
+        CompanionLayout::EdgGccBackend => {
+            verify_edg_dump_macro(
+                compiler_id,
+                executable,
+                "#define BACK_END_IS_GCC_GEN_BE 1",
+                ctx.probe,
+            )?;
+            resolve_edg_gcc_companion(compiler_id, executable, install_root, ctx)
+        }
+        CompanionLayout::EdgCpBackend => Ok((
+            discover_edg_cp_sys_includes(compiler_id, executable, install_root, ctx),
+            BTreeMap::new(),
+        )),
+    }
+}
+
+/// Verifies that `cpfe --dump_configuration` contains `expected_macro_line`.
+///
+/// # Arguments
+///
+/// * `compiler_id` - Compiler identifier for diagnostics.
+/// * `executable` - Resolved `cpfe` binary path.
+/// * `expected_macro_line` - Exact `#define BACK_END_IS_* 1` line expected.
+/// * `probe` - System probe executing `--dump_configuration`.
+///
+/// # Returns
+///
+/// Returns `Ok(())` when `expected_macro_line` is present.
+///
+/// # Errors
+///
+/// Returns a descriptive `String` reason when `--dump_configuration` fails or lacks `expected_macro_line`.
+fn verify_edg_dump_macro(
+    compiler_id: &CompilerId,
+    executable: &Path,
+    expected_macro_line: &str,
+    probe: &dyn SystemProbe,
+) -> Result<(), String> {
+    let dump_args = [CommandArg::from_static("--dump_configuration")];
+    let dump_text = probe.probe_version(executable, &dump_args).map_err(|err| {
+        format!(
+            "failed probing '--dump_configuration' on '{}': {err}",
+            executable.display()
+        )
+    })?;
+    if dump_text
+        .lines()
+        .any(|line| line.trim() == expected_macro_line)
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "EDG binary '{}' for '{compiler_id}' does not enable '{expected_macro_line}'",
+            executable.display()
+        ))
+    }
+}
+
+/// Verifies `libedg_gcc_eh_rt.a` and resolves `EDG_LIBGCCJIT_PATH` for `cpfe --backend=gcc`.
+///
+/// # Arguments
+///
+/// * `compiler_id` - Compiler identifier for diagnostics.
+/// * `executable` - Resolved `cpfe` executable path.
+/// * `install_root` - Sibling repo root or unpacked release directory.
+/// * `ctx` - Bundled filesystem, probe, environment, and platform references.
+///
+/// # Returns
+///
+/// Returns `Ok((Vec::new(), extra_env))` containing `EDG_LIBGCCJIT_PATH`.
+///
+/// # Errors
+///
+/// Returns a descriptive `String` if `libedg_gcc_eh_rt.a` or `libgccjit` cannot be located.
+fn resolve_edg_gcc_companion(
+    compiler_id: &CompilerId,
+    executable: &Path,
+    install_root: &Path,
+    ctx: CompanionCheckContext<'_>,
+) -> Result<(Vec<CommandArg>, BTreeMap<EnvVarName, EnvVarValue>), String> {
+    let mut eh_rt_candidates = Vec::with_capacity(5);
+    if let Some(exe_dir) = executable.parent() {
+        eh_rt_candidates.push(exe_dir.join("libedg_gcc_eh_rt.a"));
+        if let Some(build_dir) = exe_dir.parent() {
+            eh_rt_candidates.push(build_dir.join("lib").join("libedg_gcc_eh_rt.a"));
+            eh_rt_candidates.push(build_dir.join("lib_src").join("libedg_gcc_eh_rt.a"));
         }
     }
+    eh_rt_candidates.push(install_root.join("lib").join("libedg_gcc_eh_rt.a"));
+    eh_rt_candidates.push(install_root.join("lib_src").join("libedg_gcc_eh_rt.a"));
+
+    if !eh_rt_candidates.iter().any(|p| ctx.fs.exists(p)) {
+        return Err(format!(
+            "missing companion EH runtime 'libedg_gcc_eh_rt.a' for '{compiler_id}' under '{}'",
+            install_root.display()
+        ));
+    }
+
+    let libgccjit_path = locate_libgccjit_library(executable, ctx).ok_or_else(|| {
+        format!(
+            "missing shared library 'libgccjit' for '{compiler_id}' (set EDG_LIBGCCJIT_PATH or install libgccjit)"
+        )
+    })?;
+
+    let mut extra_env = BTreeMap::new();
+    extra_env.insert(
+        EnvVarName::from_static("EDG_LIBGCCJIT_PATH"),
+        EnvVarValue::from_sanitized(libgccjit_path.to_string_lossy()),
+    );
+    Ok((Vec::new(), extra_env))
+}
+
+/// Searches `EDG_LIBGCCJIT_PATH`, `<exe_dir>`, and standard OS directories for `libgccjit`.
+///
+/// # Arguments
+///
+/// * `executable` - Resolved `cpfe` binary path.
+/// * `ctx` - Bundled filesystem, environment, and platform references.
+///
+/// # Returns
+///
+/// Returns `Some(PathBuf)` pointing to the `libgccjit` shared library when found.
+fn locate_libgccjit_library(executable: &Path, ctx: CompanionCheckContext<'_>) -> Option<PathBuf> {
+    if let Some(raw_env) = ctx.env.get_env("EDG_LIBGCCJIT_PATH") {
+        let trimmed = raw_env.trim();
+        if !trimmed.is_empty() {
+            let explicit = PathBuf::from(trimmed);
+            if ctx.fs.exists(&explicit) {
+                return Some(explicit);
+            }
+        }
+    }
+
+    let mut candidates = Vec::with_capacity(14);
+    if let Some(exe_dir) = executable.parent() {
+        candidates.push(exe_dir.join("libgccjit-0.dll"));
+        candidates.push(exe_dir.join("libgccjit.0.dylib"));
+        candidates.push(exe_dir.join("libgccjit.so.0"));
+    }
+    candidates.extend([
+        PathBuf::from("/opt/homebrew/opt/libgccjit/lib/gcc/current/libgccjit.0.dylib"),
+        PathBuf::from("/opt/homebrew/opt/gcc/lib/gcc/current/libgccjit.0.dylib"),
+        PathBuf::from("/usr/local/opt/libgccjit/lib/gcc/current/libgccjit.0.dylib"),
+        PathBuf::from("/usr/lib/x86_64-linux-gnu/libgccjit.so.0"),
+        PathBuf::from("/usr/lib/aarch64-linux-gnu/libgccjit.so.0"),
+        PathBuf::from("/usr/lib64/libgccjit.so.0"),
+        PathBuf::from("/usr/lib/libgccjit.so.0"),
+        PathBuf::from(r"C:\msys64\ucrt64\bin\libgccjit-0.dll"),
+        PathBuf::from(r"C:\msys64\clangarm64\bin\libgccjit-0.dll"),
+        PathBuf::from(r"C:\msys64\mingw64\bin\libgccjit-0.dll"),
+    ]);
+
+    candidates.into_iter().find(|p| ctx.fs.exists(p))
+}
+
+/// Appends EDG GNU `g++` / `libstdc++` C++20 dialect and integer-limit macros onto `flags`.
+///
+/// # Arguments
+///
+/// * `flags` - Mutable argument vector for `cpfe-cp`.
+fn push_edg_gnu_cp_mode_flags(flags: &mut Vec<CommandArg>) {
+    for tok in [
+        "--g++",
+        "--gnu_version=140200",
+        "-D__GLIBCXX_TYPE_INT_N_0=__int128",
+        "-D__GLIBCXX_BITSIZE_INT_N_0=128",
+        "-D__float128=long double",
+        "-D__SCHAR_MAX__=127",
+        "-D__SHRT_MAX__=32767",
+        "-D__INT_MAX__=2147483647",
+        "-D__LONG_MAX__=9223372036854775807L",
+        "-D__LONG_LONG_MAX__=9223372036854775807LL",
+    ] {
+        flags.push(CommandArg::from_static(tok));
+    }
+}
+
+/// Queries the host C++ compiler (`clang++` or `g++`) for default `-isystem` search paths and target dialect
+/// flags so `cpfe-cp` (`cp_gen_be`) resolves standard `<vector>`, `<coroutine>`, and CRT headers cleanly.
+///
+/// # Arguments
+///
+/// * `compiler_id` - Compiler identifier selecting downstream Clang vs GNU `g++` dialect on macOS.
+/// * `executable` - Resolved `cpfe-cp` binary path.
+/// * `install_root` - Sibling repo root or unpacked release directory.
+/// * `ctx` - Bundled filesystem, probe, and platform references.
+///
+/// # Returns
+///
+/// Returns EDG dialect, preinclude, and `"--sys_include"` arguments for `cpfe-cp`.
+fn discover_edg_cp_sys_includes(
+    compiler_id: &CompilerId,
+    executable: &Path,
+    install_root: &Path,
+    ctx: CompanionCheckContext<'_>,
+) -> Vec<CommandArg> {
+    use crate::platform::{ArchKind, OsKind};
+
+    let prefer_gnu = compiler_id.as_str().ends_with("-gxx");
+    let mut flags = vec![
+        CommandArg::from_static("--clear_flag=use_predefined_macro_file"),
+        CommandArg::from_static("--instantiate=used"),
+    ];
+
+    match ctx.platform.os {
+        OsKind::MacOs => {
+            let edg_target = match ctx.platform.arch {
+                ArchKind::Aarch64 => "--target=macos_arm64",
+                ArchKind::X86_64 | ArchKind::Other(_) => "--target=macos_x86_64",
+            };
+            flags.push(CommandArg::from_static(edg_target));
+            if prefer_gnu {
+                push_edg_gnu_cp_mode_flags(&mut flags);
+            } else {
+                flags.push(CommandArg::from_static("--clang"));
+                flags.push(CommandArg::from_static("--clang_version=190100"));
+            }
+            if let Some(exe_dir) = executable.parent()
+                && let Some(build_dir) = exe_dir.parent()
+            {
+                let predef = build_dir
+                    .join("tests")
+                    .join("gcc_be")
+                    .join("host_stl_predef.h");
+                if ctx.fs.exists(&predef) {
+                    flags.push(CommandArg::from_sanitized(format!(
+                        "--preinclude={}",
+                        predef.display()
+                    )));
+                }
+            }
+            let root_predef = install_root.join("include_c++").join("host_stl_predef.h");
+            if ctx.fs.exists(&root_predef) {
+                flags.push(CommandArg::from_sanitized(format!(
+                    "--preinclude={}",
+                    root_predef.display()
+                )));
+            }
+        }
+        OsKind::Windows => {
+            flags.push(CommandArg::from_static("--microsoft"));
+            flags.push(CommandArg::from_static("--microsoft_version=1939"));
+        }
+        OsKind::Linux | OsKind::Other(_) => {
+            push_edg_gnu_cp_mode_flags(&mut flags);
+        }
+    }
+
+    let extra_dirs = ctx.platform.standard_search_dirs(&LanguageId::cpp());
+    let gnu_first = [
+        BinaryName::from_static("g++-16"),
+        BinaryName::from_static("g++-15"),
+        BinaryName::from_static("g++-14"),
+        BinaryName::from_static("g++-13"),
+        BinaryName::from_static("g++"),
+        BinaryName::from_static("clang++"),
+    ];
+    let clang_first = [
+        BinaryName::from_static("clang++"),
+        BinaryName::from_static("g++-16"),
+        BinaryName::from_static("g++-15"),
+        BinaryName::from_static("g++-14"),
+        BinaryName::from_static("g++-13"),
+        BinaryName::from_static("g++"),
+    ];
+    let host_candidates = if prefer_gnu { &gnu_first } else { &clang_first };
+    let Some(host_cxx) = host_candidates
+        .iter()
+        .find_map(|bin| ctx.probe.find_executable(bin, &extra_dirs, ctx.platform))
+    else {
+        return flags;
+    };
+
+    let query_args = [
+        CommandArg::from_static("-E"),
+        CommandArg::from_static("-x"),
+        CommandArg::from_static("c++"),
+        CommandArg::from_static("-"),
+        CommandArg::from_static("-v"),
+    ];
+    let Ok(verbose_out) = ctx.probe.probe_version(&host_cxx, &query_args) else {
+        return flags;
+    };
+
+    flags.extend(parse_preprocessor_sys_includes(&verbose_out, ctx.fs));
+    flags
+}
+
+/// Parses `#include <...> search starts here:` .. `End of search list.` lines into `--sys_include` flags.
+///
+/// # Arguments
+///
+/// * `verbose_output` - Combined `clang++`/`g++` `-E -x c++ - -v` output.
+/// * `fs` - Filesystem implementation verifying each directory exists.
+///
+/// # Returns
+///
+/// Returns alternating `"--sys_include"` and `"<dir>"` [`CommandArg`] tokens.
+pub(crate) fn parse_preprocessor_sys_includes(
+    verbose_output: &str,
+    fs: &dyn FileSystem,
+) -> Vec<CommandArg> {
+    let mut flags = Vec::new();
+    let mut in_block = false;
+    for line in verbose_output.lines() {
+        if line.contains("#include <...> search starts here:") {
+            in_block = true;
+            continue;
+        }
+        if in_block && line.contains("End of search list.") {
+            break;
+        }
+        if in_block {
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && !trimmed.ends_with("(framework directory)")
+                && fs.is_dir(Path::new(trimmed))
+            {
+                flags.push(CommandArg::from_static("--sys_include"));
+                flags.push(CommandArg::from_sanitized(trimmed));
+            }
+        }
+    }
+    flags
 }
 
 /// Locates `libcoblang_rt.*` / `coblang_rt.*` and produces `-L` linker flags plus runtime search env vars.

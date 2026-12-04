@@ -3,7 +3,7 @@
 ![test coverage](https://img.shields.io/badge/test%20coverage-100%25-brightgreen)
 ![doc coverage](https://img.shields.io/badge/doc%20coverage-100%25-brightgreen)
 
-**`compiler-benchmarks`** is a cross-platform compiler benchmarking Rust library (`compiler_benchmarks`) and command-line tool (`cbench`) engineered for rigorous, apples-to-apples evaluation of **R**, **OCaml**, **COBOL**, and arbitrary user-defined compilers across shared multi-language test suites.
+**`compiler-benchmarks`** is a cross-platform compiler benchmarking Rust library (`compiler_benchmarks`) and command-line tool (`cbench`) engineered for rigorous, apples-to-apples evaluation of **R**, **OCaml**, **COBOL**, **C**, **C++** `(Frontend × Backend)` pipelines, and arbitrary user-defined compilers across shared multi-language test suites.
 
 Whether you are building a brand-new ahead-of-time native compiler, tuning a bytecode virtual machine, comparing JIT optimization tiers, or auditing cross-language runtime performance, `cbench` automates the entire benchmarking lifecycle—from executable discovery and isolated compilation to artifact size inspection, deterministic output verification, adaptive statistical timing, outlier detection, and multi-format reporting.
 
@@ -53,7 +53,8 @@ General-purpose command-timers benchmark a single command string in isolation, l
 
 ## Core Capabilities
 
-- **15 Built-in Compilers Across R, OCaml, and COBOL (Including Two-Tier `rook`, `coblang`, & `olang` Discovery):** Out-of-the-box auto-discovery, version disambiguation (distinguishing GNU R, GraalVM FastR, and pqR even when all three expose an `Rscript` binary), curated optimization profiles (`debug`, `default`, `release`, `max-opt`), and automatic two-tier resolution for **[`rook`](https://github.com/SamuelMarks/rook)** (`../rook`), **[`coblang`](https://github.com/SamuelMarks/coblang)** (`../coblang`), and **[`olang`](https://github.com/SamuelMarks/olang)** (`../olang`) that probes local sibling WiP builds first and falls back to downloading SHA-256-verified pre-built GitHub Release binaries without ever compiling from source.
+- **35 Built-in Compiler Pipelines Across R, OCaml, COBOL, C, and C++:** Out-of-the-box auto-discovery, version disambiguation (distinguishing GNU R, GraalVM FastR, and pqR behind `Rscript`, and rejecting macOS `/usr/bin/gcc` Apple-Clang wrappers when probing GNU `gcc`/`g++`), curated optimization profiles (`debug`, `default`, `release`, `max-opt`), and automatic two-tier resolution for **[`rook`](https://github.com/SamuelMarks/rook)** (`../rook`), **[`coblang`](https://github.com/SamuelMarks/coblang)** (`../coblang`), **[`olang`](https://github.com/SamuelMarks/olang)** (`../olang`), and **[`edgcpp-compiler`](https://github.com/SamuelMarks/edgcpp-compiler)** (`edgcpp-compiler-multibackend`) that probes local sibling WiP builds first and falls back to downloading SHA-256-verified pre-built GitHub Release binaries without ever compiling from source.
+- **Factorial `(Frontend × Backend)` C & C++ Pipeline Modeling (`suites/edgcpp/`):** Rather than treating an AST/IL frontend (`edgcpp`) as a peer of full compilers (`clang`/`gcc`), `cbench` models C and C++ pipelines across `CompilerFrontend` (`edg`, `clang`, `gcc`), `BackendFamily` (`llvm`, `gcc`, `transpiled-c-*`, `transpiled-cpp-*`, `frontend-only`), and `OptimizerFamily` (`llvm`, `gcc`, `frontend-only`), supporting shell-free two-stage transpilation (`TranspiledAheadOfTime`), relocatable `.o` & `-fsyntax-only` benchmarks (`TestKind::ObjectCompileOnly` / `FrontendSyntaxOnly`), and `cpfe --timing` (`fe_cpu_s` / `be_cpu_s`) phase-split extraction.
 - **Declarative & Programmatic Custom Compilers:** Register newly developed compilers for R, OCaml, COBOL—or introduce entirely new languages (such as C, Rust, Zig, or custom DSLs)—via `[[compilers]]` and `[suite.language_extensions]` in `bench.toml` or `CompilerSpec` builders in Rust.
 - **Dual-Convention Suite Auto-Discovery:** Automatically discovers benchmarks organized either **test-centrically** (`benchmarks/<test>/{main.R, main.ml, main.cob, expected.txt, input.txt}`) or **language-centrically** (`benchmarks/<lang>/<test>.<ext>`), merging optional overrides from `bench.toml`.
 - **Isolated Scratch Workspaces:** Every `(test, compiler)` pair compiles and executes inside a dedicated RAII temporary directory (`TempWorkspace`) so object files, `.Rc`/`.bc` modules, and native `.exe` artifacts never collide.
@@ -67,7 +68,7 @@ General-purpose command-timers benchmark a single command string in isolation, l
 
 ## Built-in Compiler Catalog
 
-`CompilerCatalog::with_builtins()` ships with **15 preconfigured compiler and runtime specifications** across R, OCaml, and COBOL. For `rook`, `coblang`, and `olang`, discovery checks `../{rook,coblang,olang}` local WiP builds first, then `PATH`, and falls back (e.g., in CI) to downloading and caching the latest tagged pre-built binary release from GitHub Releases (never compiling from source):
+`CompilerCatalog::with_builtins()` ships with **35 preconfigured compiler and runtime specifications** across R, OCaml, COBOL, C, and C++. For `rook`, `coblang`, `olang`, and `edgcpp-compiler`, discovery checks local sibling WiP builds (`../{rook,coblang,olang,edgcpp-compiler-multibackend,edgcpp-compiler}`) first, then `PATH`, and falls back (e.g., in CI) to downloading and caching the latest tagged pre-built binary release from GitHub Releases (never compiling from source):
 
 | Compiler ID | Display Name | Language | Probed Binaries / Source | Execution Mode | Artifact | Profile Tuning (`debug` / `default` / `release` / `max-opt`) |
 | :--- | :--- | :---: | :--- | :--- | :---: | :--- |
@@ -86,11 +87,27 @@ General-purpose command-timers benchmark a single command string in isolation, l
 | `gcobol` | GCC COBOL (`gcobol`) | `cobol` | `gcobol` | `AheadOfTime` | `<test>[.exe]` | `["-g","-O0"]` / `[]` / `["-O2"]` / `["-O3"]` |
 | `ibm-cobol` | IBM COBOL (`cob2`) | `cobol` | `cob2` | `AheadOfTime` | `<test>[.exe]` | `["-g"]` / `[]` / `["-O2"]` / `["-O3"]` |
 | `microfocus-cobol` | Micro Focus / Rocket COBOL (`cob`) | `cobol` | `cob` | `AheadOfTime` | `<test>[.exe]` | `["-x","-g"]` / `["-x"]` / `["-x","-C","OPT(2)"]` / `["-x","-C","OPT(4)"]` |
+| `edg-llvm` / `edgxx-llvm` | EDG `cpfe`/`edg++` + Native LLVM Backend | `c` / `cpp` | `edgcpp-compiler-multibackend` $\rightarrow$ [`SamuelMarks/edgcpp-compiler`](https://github.com/SamuelMarks/edgcpp-compiler) | `AheadOfTime` | `<test>[.exe]` / `<test>.o` | `["-O0","-g"]` / `["-O0"]` / `["-O2"]` / `["-O3"]` |
+| `edg-gcc` / `edgxx-gcc` | EDG `cpfe`/`edg++` + Native GCC (`libgccjit`) Backend | `c` / `cpp` | `edgcpp-compiler-multibackend` $\rightarrow$ [`SamuelMarks/edgcpp-compiler`](https://github.com/SamuelMarks/edgcpp-compiler) | `AheadOfTime` | `<test>[.exe]` / `<test>.o` | `["-O0","-g"]` / `["-O0"]` / `["-O2"]` / `["-O3"]` |
+| `edg-c-clang` / `edg-c-gcc` | EDG Legacy `c_gen_be` (`.int.c`) + Clang / GCC | `c` (`+cpp`) | `cpfe --backend=c` + `clang` / GNU `gcc` | `TranspiledAheadOfTime` | `.int.c` $\rightarrow$ `<test>[.exe]` | Matched Stage-2 `-O0`..`-O3` |
+| `edgxx-cp-clangxx` / `edgxx-cp-gxx` | EDG Legacy `cp_gen_be` (`.int.cpp`) + Clang++ / G++ | `cpp` | `cpfe-cp` + `clang++` / GNU `g++` | `TranspiledAheadOfTime` | `.int.cpp` $\rightarrow$ `<test>[.exe]` | Matched Stage-2 `-O0`..`-O3` |
+| `clang` / `clangxx` | Clang / Clang++ Native C/C++ Compiler | `c` / `cpp` | `clang`, `clang++` (prefers Homebrew/matched LLVM) | `AheadOfTime` | `<test>[.exe]` / `<test>.o` | `["-O0","-g"]` / `["-O0"]` / `["-O2"]` / `["-O3"]` |
+| `gcc` / `gxx` | GNU C / C++ Compiler (`gcc` / `g++`) | `c` / `cpp` | `gcc-16`..`gcc` / `g++-16`..`g++` (excludes `"clang"`) | `AheadOfTime` | `<test>[.exe]` / `<test>.o` | `["-O0","-g"]` / `["-O0"]` / `["-O2"]` / `["-O3"]` |
+| `edg-fe-*` / `clang-fe-*` / `gcc-fe-*` | Pure C / C++ Front-End Syntax & Sema Checkers | `c` / `cpp` | `cpfe`, `clang`, GNU `gcc` (`-fsyntax-only`) | `FrontendOnly` | — | Syntax/IL analysis only |
 
 Built-in source file extension mappings:
 - **R (`r`):** `.R`, `.r`
 - **OCaml (`ocaml`):** `.ml`
 - **COBOL (`cobol`):** `.cob`, `.cbl`, `.cobol`
+- **C (`c`):** `.c`
+- **C++ (`cpp`):** `.cpp`, `.cc`, `.cxx`
+
+To run the dedicated C/C++ `(Frontend × Backend)` multi-backend suite (`suites/edgcpp/bench.toml`) against a local checkout of `edgcpp-compiler-multibackend`:
+
+```sh
+cbench verify --config suites/edgcpp/bench.toml --sibling-root /Volumes/external_repos
+cbench run    --config suites/edgcpp/bench.toml --sibling-root /Volumes/external_repos --profile release
+```
 
 ### Two-Tier Resolution (`SiblingWip` $\rightarrow$ `GithubRelease` Binary Cache)
 

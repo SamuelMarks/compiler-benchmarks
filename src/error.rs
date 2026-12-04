@@ -6,6 +6,8 @@
 
 use std::path::PathBuf;
 
+use crate::types::TranspileStage;
+
 /// Unified error type covering all library, backend, configuration, and CLI failures.
 #[derive(Debug, derive_more::Display, derive_more::Error, derive_more::From)]
 pub enum Error {
@@ -355,6 +357,36 @@ pub enum Error {
     DuplicatePlatformReport {
         /// Canonical `<os>-<arch>` platform slug that appeared more than once.
         platform_slug: String,
+    },
+
+    /// One stage of a two-stage transpiler pipeline (`TranspiledAheadOfTime`) exited with a non-zero status.
+    #[display(
+        "transpilation stage '{stage}' failed for test '{test_name}' with compiler '{compiler_id}' (exit {exit_code:?}): {stderr}"
+    )]
+    #[from(ignore)]
+    TranspilationStageFailed {
+        /// Identifier of the failing two-stage compiler pipeline.
+        compiler_id: String,
+        /// Canonical test name being compiled.
+        test_name: String,
+        /// Stage (`stage1-frontend-emit` or `stage2-downstream-compile`) that failed.
+        stage: TranspileStage,
+        /// Exit code returned by the child process, if any.
+        exit_code: Option<i32>,
+        /// Captured standard error output from the failing stage.
+        stderr: String,
+    },
+
+    /// Downstream host C/C++ compiler required by a two-stage transpiler pipeline was not found.
+    #[display(
+        "downstream compiler for two-stage pipeline '{compiler_id}' was not found (searched: {searched_binaries:?})"
+    )]
+    #[from(ignore)]
+    DownstreamCompilerNotFound {
+        /// Identifier of the two-stage compiler pipeline.
+        compiler_id: String,
+        /// Candidate downstream executable names searched.
+        searched_binaries: Vec<String>,
     },
 }
 

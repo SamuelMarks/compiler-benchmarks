@@ -10,11 +10,12 @@ use crate::error::{Error, Result};
 use crate::io::FileSystem;
 use crate::platform::PlatformInfo;
 use crate::toolchain::{
-    CompilerSourceOrigin, MaintainedSourceSpec, ResolvedToolchain, resolve_companion_artifacts,
+    CompanionCheckContext, CompilerSourceOrigin, MaintainedSourceSpec, ResolvedToolchain,
+    resolve_companion_artifacts,
 };
 use crate::types::{
     BinaryName, CompilerId, DetectedVersion, GitCommitShort, GitWorktreeState, ReleaseTag,
-    TargetBuildProfilePreference,
+    SiblingBuildSystem, TargetBuildProfilePreference,
 };
 
 /// Outcome of probing a single sibling `WiP` repository (`../<sibling_dir>`).
@@ -32,7 +33,7 @@ pub enum SiblingProbeOutcome {
     },
 }
 
-/// Probes `sibling_roots` for `<root>/<source.sibling_dir>` without compiling from source.
+/// Probes `sibling_roots` for `<root>/<source.sibling_dir>` (and configured aliases) without compiling from source.
 ///
 /// # Arguments
 ///
@@ -40,9 +41,8 @@ pub enum SiblingProbeOutcome {
 /// * `binaries` - Candidate executable names for the compiler.
 /// * `source` - Maintained sibling directory and companion runtime specification.
 /// * `sibling_roots` - Ordered parent directories searched for `<sibling_dir>`.
-/// * `profile_pref` - Whether `release` or `debug` Cargo build artifacts are preferred first.
-/// * `fs` - Filesystem abstraction used to inspect `Cargo.toml`, `.git/`, and `target/`.
-/// * `platform` - Target OS and CPU architecture descriptor.
+/// * `profile_pref` - Whether `release` or `debug` build artifacts are preferred first.
+/// * `ctx` - Bundled filesystem, probe, environment, and platform references.
 ///
 /// # Returns
 ///
@@ -54,8 +54,7 @@ pub fn probe_sibling_wip(
     source: &MaintainedSourceSpec,
     sibling_roots: &[PathBuf],
     profile_pref: TargetBuildProfilePreference,
-    fs: &dyn FileSystem,
-    platform: &PlatformInfo,
+    ctx: CompanionCheckContext<'_>,
 ) -> SiblingProbeOutcome {
     if sibling_roots.is_empty() {
         return SiblingProbeOutcome::Missed {
@@ -68,19 +67,23 @@ pub fn probe_sibling_wip(
 
     let mut last_reason = String::new();
     for root in sibling_roots {
-        let repo_dir = root.join(source.sibling_dir.as_str());
-        match inspect_single_sibling_repo(
-            compiler_id,
-            binaries,
-            source,
-            &repo_dir,
-            profile_pref,
-            fs,
-            platform,
-        ) {
-            Ok(resolved) => return SiblingProbeOutcome::Found(Box::new(resolved)),
-            Err(err) => {
-                last_reason = err.to_string();
+        for dir_name in
+            core::iter::once(&source.sibling_dir).chain(source.sibling_dir_aliases.iter())
+        {
+            let repo_dir = root.join(dir_name.as_str());
+            match inspect_single_sibling_repo(
+                compiler_id,
+                binaries,
+                source,
+                &repo_dir,
+                dir_name.as_str(),
+                profile_pref,
+                ctx,
+            ) {
+                Ok(resolved) => return SiblingProbeOutcome::Found(Box::new(resolved)),
+                Err(err) => {
+                    last_reason = err.to_string();
+                }
             }
         }
     }
@@ -90,17 +93,17 @@ pub fn probe_sibling_wip(
     }
 }
 
-/// Inspects a single `<repo_dir>` candidate for `Cargo.toml`, `.git`, pre-built binaries, and runtime files.
+/// Inspects a single `<repo_dir>` candidate (Cargo workspace or EDG `CMake` tree) for pre-built binaries and companion files.
 ///
 /// # Arguments
 ///
 /// * `compiler_id` - Compiler identifier reported on failure.
 /// * `binaries` - Candidate executable names.
 /// * `source` - Maintained sibling and companion layout specification.
-/// * `repo_dir` - Candidate sibling repository root path (e.g., `../rook`).
-/// * `profile_pref` - Preferred Cargo profile order (`ReleasePreferred` or `DebugPreferred`).
-/// * `fs` - Filesystem implementation.
-/// * `platform` - Target platform descriptor.
+/// * `repo_dir` - Candidate sibling repository root path (e.g., `../rook` or `../edgcpp-compiler-multibackend`).
+/// * `dir_label` - Directory basename used in version provenance formatting.
+/// * `profile_pref` - Preferred build profile order (`ReleasePreferred` or `DebugPreferred`).
+/// * `ctx` - Bundled filesystem, probe, environment, and platform references.
 ///
 /// # Returns
 ///
@@ -108,18 +111,68 @@ pub fn probe_sibling_wip(
 ///
 /// # Errors
 ///
-/// Returns [`Error::SiblingRepoInvalid`] if `Cargo.toml`, the binary, or companion files are absent.
+/// Returns [`Error::SiblingRepoInvalid`] if the build manifest, binary, or companion files are absent.
 pub fn inspect_single_sibling_repo(
     compiler_id: &CompilerId,
     binaries: &[BinaryName],
     source: &MaintainedSourceSpec,
     repo_dir: &Path,
+    dir_label: &str,
     profile_pref: TargetBuildProfilePreference,
-    fs: &dyn FileSystem,
-    platform: &PlatformInfo,
+    ctx: CompanionCheckContext<'_>,
+) -> Result<ResolvedToolchain> {
+    match source.build_system {
+        SiblingBuildSystem::CargoWorkspace => inspect_cargo_sibling_repo(
+            compiler_id,
+            binaries,
+            source,
+            repo_dir,
+            dir_label,
+            profile_pref,
+            ctx,
+        ),
+        SiblingBuildSystem::EdgCmake => inspect_edg_cmake_sibling_repo(
+            compiler_id,
+            binaries,
+            source,
+            repo_dir,
+            dir_label,
+            profile_pref,
+            ctx,
+        ),
+    }
+}
+
+/// Inspects a Rust Cargo sibling workspace (`Cargo.toml` + `target/{release,debug}`).
+///
+/// # Arguments
+///
+/// * `compiler_id` - Compiler identifier reported on failure.
+/// * `binaries` - Candidate executable names.
+/// * `source` - Maintained sibling and companion layout specification.
+/// * `repo_dir` - Candidate sibling repository root path.
+/// * `dir_label` - Directory basename used in version provenance formatting.
+/// * `profile_pref` - Preferred Cargo profile order (`ReleasePreferred` or `DebugPreferred`).
+/// * `ctx` - Bundled filesystem, probe, environment, and platform references.
+///
+/// # Returns
+///
+/// Returns [`ResolvedToolchain`] on hit.
+///
+/// # Errors
+///
+/// Returns [`Error::SiblingRepoInvalid`] if `Cargo.toml`, the binary, or companion files are absent.
+fn inspect_cargo_sibling_repo(
+    compiler_id: &CompilerId,
+    binaries: &[BinaryName],
+    source: &MaintainedSourceSpec,
+    repo_dir: &Path,
+    dir_label: &str,
+    profile_pref: TargetBuildProfilePreference,
+    ctx: CompanionCheckContext<'_>,
 ) -> Result<ResolvedToolchain> {
     let cargo_toml_path = repo_dir.join("Cargo.toml");
-    if !fs.exists(&cargo_toml_path) {
+    if !ctx.fs.exists(&cargo_toml_path) {
         return Err(Error::SiblingRepoInvalid {
             compiler_id: compiler_id.to_string(),
             repo_path: repo_dir.to_path_buf(),
@@ -128,7 +181,8 @@ pub fn inspect_single_sibling_repo(
     }
 
     let cargo_toml_raw =
-        fs.read_to_string(&cargo_toml_path)
+        ctx.fs
+            .read_to_string(&cargo_toml_path)
             .map_err(|err| Error::SiblingRepoInvalid {
                 compiler_id: compiler_id.to_string(),
                 repo_path: repo_dir.to_path_buf(),
@@ -141,15 +195,15 @@ pub fn inspect_single_sibling_repo(
             reason: format!("invalid Cargo.toml: {err}"),
         })?;
 
-    let provenance = inspect_git_provenance(repo_dir, fs);
-    let candidate_dirs = candidate_target_profile_dirs(repo_dir, profile_pref, platform);
+    let provenance = inspect_git_provenance(repo_dir, ctx.fs);
+    let candidate_dirs = candidate_target_profile_dirs(repo_dir, profile_pref, ctx.platform);
 
     let mut found_bin: Option<(PathBuf, String)> = None;
     'dir_loop: for (profile_dir, profile_label) in &candidate_dirs {
         for base_bin in binaries {
-            for lookup_name in platform.binary_lookup_names(base_bin) {
+            for lookup_name in ctx.platform.binary_lookup_names(base_bin) {
                 let candidate_exe = profile_dir.join(&lookup_name);
-                if fs.exists(&candidate_exe) && !fs.is_dir(&candidate_exe) {
+                if ctx.fs.exists(&candidate_exe) && !ctx.fs.is_dir(&candidate_exe) {
                     found_bin = Some((candidate_exe, profile_label.clone()));
                     break 'dir_loop;
                 }
@@ -172,8 +226,7 @@ pub fn inspect_single_sibling_repo(
         source.companion_layout,
         &executable,
         repo_dir,
-        fs,
-        platform,
+        ctx,
     )
     .map_err(|reason| Error::SiblingRepoInvalid {
         compiler_id: compiler_id.to_string(),
@@ -181,8 +234,7 @@ pub fn inspect_single_sibling_repo(
         reason,
     })?;
 
-    let provenance_version =
-        format_sibling_version(source.sibling_dir.as_str(), &cargo_version, &provenance);
+    let provenance_version = format_sibling_version(dir_label, &cargo_version, &provenance);
     let worktree_state = provenance.into_worktree_state();
 
     Ok(ResolvedToolchain {
@@ -196,6 +248,184 @@ pub fn inspect_single_sibling_repo(
         extra_compile_args,
         extra_env,
     })
+}
+
+/// Inspects an EDG `CMake` build tree (`CMakeLists.txt` + `src/version.h` + `build*/.../bin/{cpfe,edg++,cpfe-cp}`).
+///
+/// Iterates pre-built `CMake` binary directories in profile preference order and validates backend
+/// capabilities (`--dump_configuration` / `libedg_gcc_eh_rt.a`) per candidate so e.g. `edg-llvm`
+/// skips a GCC-only build folder and selects a unified Mode-D or LLVM-enabled build folder.
+///
+/// # Arguments
+///
+/// * `compiler_id` - Compiler identifier reported on failure.
+/// * `binaries` - Candidate executable names (`cpfe`, `edg++`, `cpfe-cp`).
+/// * `source` - Maintained sibling and companion layout specification.
+/// * `repo_dir` - Candidate sibling repository root path.
+/// * `dir_label` - Directory basename used in version provenance formatting.
+/// * `profile_pref` - Preferred `CMake` build profile order (`ReleasePreferred` or `DebugPreferred`).
+/// * `ctx` - Bundled filesystem, probe, environment, and platform references.
+///
+/// # Returns
+///
+/// Returns [`ResolvedToolchain`] when a matching pre-built EDG binary and backend layout exist.
+///
+/// # Errors
+///
+/// Returns [`Error::SiblingRepoInvalid`] if `CMakeLists.txt`, pre-built binaries, or required backends are missing.
+fn inspect_edg_cmake_sibling_repo(
+    compiler_id: &CompilerId,
+    binaries: &[BinaryName],
+    source: &MaintainedSourceSpec,
+    repo_dir: &Path,
+    dir_label: &str,
+    profile_pref: TargetBuildProfilePreference,
+    ctx: CompanionCheckContext<'_>,
+) -> Result<ResolvedToolchain> {
+    if !ctx.fs.exists(&repo_dir.join("CMakeLists.txt")) {
+        return Err(Error::SiblingRepoInvalid {
+            compiler_id: compiler_id.to_string(),
+            repo_path: repo_dir.to_path_buf(),
+            reason: "CMakeLists.txt not found".to_string(),
+        });
+    }
+
+    let version_header_raw = ctx
+        .fs
+        .read_to_string(&repo_dir.join("src").join("version.h"))
+        .ok();
+    let edg_version = parse_edg_version_header(version_header_raw.as_deref());
+    let provenance = inspect_git_provenance(repo_dir, ctx.fs);
+    let candidate_dirs = candidate_edg_cmake_dirs(repo_dir, profile_pref);
+
+    let mut last_companion_err: Option<String> = None;
+    for (bin_dir, profile_label) in &candidate_dirs {
+        for base_bin in binaries {
+            for lookup_name in ctx.platform.binary_lookup_names(base_bin) {
+                let candidate_exe = bin_dir.join(&lookup_name);
+                if ctx.fs.exists(&candidate_exe) && !ctx.fs.is_dir(&candidate_exe) {
+                    match resolve_companion_artifacts(
+                        compiler_id,
+                        source.companion_layout,
+                        &candidate_exe,
+                        repo_dir,
+                        ctx,
+                    ) {
+                        Ok((extra_compile_args, extra_env)) => {
+                            let provenance_version =
+                                format_sibling_version(dir_label, &edg_version, &provenance);
+                            let worktree_state = provenance.into_worktree_state();
+                            return Ok(ResolvedToolchain {
+                                executable: candidate_exe,
+                                provenance_version,
+                                origin: CompilerSourceOrigin::SiblingWip {
+                                    repo_dir: repo_dir.to_path_buf(),
+                                    profile_dir: profile_label.clone(),
+                                    worktree_state,
+                                },
+                                extra_compile_args,
+                                extra_env,
+                            });
+                        }
+                        Err(reason) => {
+                            last_companion_err = Some(reason);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let reason = last_companion_err.unwrap_or_else(|| {
+        "no pre-built binary found in CMake build directories (source compilation disabled)"
+            .to_string()
+    });
+    Err(Error::SiblingRepoInvalid {
+        compiler_id: compiler_id.to_string(),
+        repo_path: repo_dir.to_path_buf(),
+        reason,
+    })
+}
+
+/// Extracts `VERSION_NUMBER` (e.g., `"7.0"`) from EDG's `src/version.h` text.
+///
+/// # Arguments
+///
+/// * `version_h` - Optional raw contents of `src/version.h`.
+///
+/// # Returns
+///
+/// Returns the extracted version string, defaulting to `"0.0.0"` when absent.
+fn parse_edg_version_header(version_h: Option<&str>) -> String {
+    let Some(text) = version_h else {
+        return "0.0.0".to_string();
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("#define VERSION_NUMBER")
+            && let Some((_, after_first_quote)) = rest.split_once('"')
+            && let Some((ver, _)) = after_first_quote.split_once('"')
+            && !ver.trim().is_empty()
+        {
+            return ver.trim().to_string();
+        }
+    }
+    "0.0.0".to_string()
+}
+
+/// Builds ordered `(binary_dir, profile_label)` `CMake` build output directories for EDG repositories.
+///
+/// # Arguments
+///
+/// * `repo_dir` - Sibling EDG repository root directory.
+/// * `profile_pref` - Preferred build profile order (`ReleasePreferred` or `DebugPreferred`).
+///
+/// # Returns
+///
+/// Returns ordered `(PathBuf, String)` pairs searched for `cpfe`, `edg++`, and `cpfe-cp`.
+fn candidate_edg_cmake_dirs(
+    repo_dir: &Path,
+    profile_pref: TargetBuildProfilePreference,
+) -> Vec<(PathBuf, String)> {
+    let release_rel_dirs = [
+        ("build/release/bin", "release"),
+        ("build-rel/bin", "build-rel"),
+        ("build-rel/src", "build-rel/src"),
+        ("build-rel/src/cmake/cpfe-cp", "build-rel/cpfe-cp"),
+        ("build/multibackend-release/bin", "multibackend-release"),
+        ("build/multibackend-final/bin", "multibackend-final"),
+        ("build/llvm-release/bin", "llvm-release"),
+        ("build/gcc-be-release/bin", "gcc-be-release"),
+        ("build/clang-release/bin", "clang-release"),
+        ("build/gcc-release/bin", "gcc-release"),
+    ];
+    let debug_rel_dirs = [
+        ("build/multibackend-debug/bin", "multibackend-debug"),
+        ("build/llvm-debug/bin", "llvm-debug"),
+        ("build/llvm-agent/bin", "llvm-agent"),
+        ("build/gcc-be-debug/bin", "gcc-be-debug"),
+        ("build/gcc-agent/bin", "gcc-agent"),
+        ("build/mode-a-neither/bin", "mode-a-neither"),
+        ("build/clang/bin", "clang-debug"),
+        ("build/gcc/bin", "gcc-debug"),
+        ("build/bin", "build-bin"),
+    ];
+
+    let mut out = Vec::with_capacity(release_rel_dirs.len() + debug_rel_dirs.len());
+    let groups = match profile_pref {
+        TargetBuildProfilePreference::ReleasePreferred => {
+            [release_rel_dirs.as_slice(), debug_rel_dirs.as_slice()]
+        }
+        TargetBuildProfilePreference::DebugPreferred => {
+            [debug_rel_dirs.as_slice(), release_rel_dirs.as_slice()]
+        }
+    };
+    for group in groups {
+        for (rel_path, label) in group {
+            out.push((repo_dir.join(rel_path), (*label).to_string()));
+        }
+    }
+    out
 }
 
 /// Extracts `[workspace.package].version` or `[package].version` from `Cargo.toml` text.

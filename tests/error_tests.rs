@@ -6,6 +6,7 @@ use std::path::PathBuf;
 #[cfg(feature = "cli")]
 use std::process::Command;
 
+use compiler_benchmarks::types::TranspileStage;
 use compiler_benchmarks::{Error, Result};
 
 /// Helper returning an `Err` if `condition` is false, avoiding `assert!` panic branches.
@@ -180,6 +181,24 @@ fn domain_error_variants_display_debug_and_source() -> Result<()> {
         },
         Error::CliArgument {
             message: "unknown flag".to_string(),
+        },
+        Error::TranspilationStageFailed {
+            compiler_id: "edg-c-clang".to_string(),
+            test_name: "fib".to_string(),
+            stage: TranspileStage::Stage1FrontendEmit,
+            exit_code: Some(4),
+            stderr: "EDG syntax error".to_string(),
+        },
+        Error::TranspilationStageFailed {
+            compiler_id: "edgxx-cp-clangxx".to_string(),
+            test_name: "coro".to_string(),
+            stage: TranspileStage::Stage2DownstreamCompile,
+            exit_code: None,
+            stderr: "clang++ link error".to_string(),
+        },
+        Error::DownstreamCompilerNotFound {
+            compiler_id: "edg-c-gcc".to_string(),
+            searched_binaries: vec!["gcc-16".to_string(), "gcc".to_string()],
         },
     ];
 

@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 use compiler_benchmarks::io::{FileSystem, InMemoryFileSystem, StdFileSystem, TempWorkspace};
 use compiler_benchmarks::model::{
-    BenchmarkSuite, BenchmarkTest, CompilerSpec, DiscoveredCompiler, ExecutionMode,
-    OutputExpectation, ProfileConfig, StdoutMatcher, TemplateContext, expand_template_args,
+    BenchmarkSuite, BenchmarkTest, CompilePlan, CompilerSpec, DiscoveredCompiler, ExecutionMode,
+    OutputExpectation, PipelineTaxonomy, ProfileConfig, StdoutMatcher, TemplateContext,
+    expand_template_args, parse_edg_timing_stderr,
 };
 use compiler_benchmarks::platform::PlatformInfo;
 use compiler_benchmarks::process::{
@@ -15,9 +16,9 @@ use compiler_benchmarks::process::{
     ProcessRunner, SystemProbe, TimedRunSample,
 };
 use compiler_benchmarks::types::{
-    BinaryName, ByteSize, CommandArg, CompilerDisplayName, CompilerId, DetectedVersion,
-    DurationSeconds, EnvVarName, EnvVarValue, ExitStatusCode, LanguageId, OptimizationProfile,
-    SuiteName, TestName,
+    BackendFamily, BinaryName, ByteSize, CommandArg, CompilerDisplayName, CompilerFrontend,
+    CompilerId, DetectedVersion, DurationSeconds, EnvVarName, EnvVarValue, ExitStatusCode,
+    LanguageId, OptimizationProfile, OptimizerFamily, SuiteName, TestKind, TestName,
 };
 use compiler_benchmarks::{Error, Result};
 
@@ -369,6 +370,7 @@ fn template_expansion_happy_and_error_paths() -> Result<()> {
     let ctx_with_out = TemplateContext {
         input_path: Path::new(r"C:\bench\fib.R"),
         output_path: Some(Path::new(r"C:\tmp\fib.Rc")),
+        intermediate_path: Some(Path::new(r"C:\tmp\fib.int.c")),
         profile_flags: &flags,
         program_args: &prog_args,
         opt_level: &opt,
@@ -489,6 +491,7 @@ fn aot_compiler_command_generation() -> Result<()> {
     let mut bad_tpl_disc = aot_disc;
     bad_tpl_disc.spec.mode = ExecutionMode::AheadOfTime {
         compile_template: vec!["{bad_compile}".to_string()],
+        object_compile_template: None,
         run_template: vec!["{bad_run}".to_string()],
     };
     check(
@@ -534,8 +537,11 @@ fn bytecode_vm_compiler_command_generation() -> Result<()> {
             binaries: vec![BinaryName::try_new("ocamlc")?],
             version_args: vec![CommandArg::try_new("-version")?],
             version_match: None,
+            version_exclude: None,
             version_strategy: compiler_benchmarks::VersionProbeStrategy::CliBanner,
             source: None,
+            taxonomy: None,
+            phase_timing_flag: None,
             mode: ExecutionMode::BytecodeVm {
                 compile_template: vec![
                     "{input}".to_string(),
@@ -769,5 +775,660 @@ fn verify_all_output_matchers(cid: &CompilerId, tname: &TestName) -> Result<()> 
         "contains mismatch",
     )?;
 
+    Ok(())
+}
+
+/// Tests `MockSystemProbe::register_probe_with_args`, `{intermediate}` expansion, `parse_edg_timing_stderr`, and `CompilePlan` builders.
+#[test]
+fn edg_timing_parser_transpiled_plans_and_frontend_only_modes() -> Result<()> {
+    let mut arg_probe = MockSystemProbe::new();
+    let cpfe_path = PathBuf::from("/sib/edg/bin/cpfe");
+    let dump_arg = CommandArg::try_new("--dump_configuration")?;
+    let bad_arg = CommandArg::try_new("--bad_probe")?;
+    arg_probe.register_binary("cpfe", cpfe_path.clone(), "edg 6.7");
+    arg_probe.register_probe_with_args(
+        cpfe_path.clone(),
+        vec![dump_arg.clone()],
+        Ok("#define BACK_END_IS_LLVM_GEN_BE 1".to_string()),
+    );
+    arg_probe.register_probe_with_args(
+        cpfe_path.clone(),
+        vec![bad_arg.clone()],
+        Err("probe boom".to_string()),
+    );
+    check(
+        arg_probe
+            .probe_version(&cpfe_path, &[dump_arg])?
+            .contains("BACK_END_IS_LLVM_GEN_BE")
+            && arg_probe.probe_version(&cpfe_path, &[bad_arg]).is_err()
+            && arg_probe.probe_version(&cpfe_path, &[])? == "edg 6.7",
+        "MockSystemProbe::register_probe_with_args Ok, Err, and fallback",
+    )?;
+
+    let opt = CommandArg::try_new("2")?;
+    let ctx_with_int = TemplateContext {
+        input_path: Path::new("/bench/fib.c"),
+        output_path: Some(Path::new("/tmp/fib")),
+        intermediate_path: Some(Path::new("/tmp/fib.int.c")),
+        profile_flags: &[],
+        program_args: &[],
+        opt_level: &opt,
+    };
+    let expanded_int = expand_template_args(&["{intermediate}".to_string()], &ctx_with_int)?;
+    check(
+        expanded_int.first().map(CommandArg::as_str) == Some("/tmp/fib.int.c"),
+        "{intermediate} expansion succeeds",
+    )?;
+    let ctx_no_int = TemplateContext {
+        intermediate_path: None,
+        ..ctx_with_int
+    };
+    check(
+        expand_template_args(&["{intermediate}".to_string()], &ctx_no_int).is_err(),
+        "{intermediate} missing error",
+    )?;
+
+    let tax = PipelineTaxonomy::new(CompilerFrontend::Edg, BackendFamily::TranspiledCLlvm)
+        .with_optimizer_family(OptimizerFamily::Llvm);
+    check(
+        tax.frontend == CompilerFrontend::Edg
+            && tax.optimizer_family == OptimizerFamily::Llvm
+            && tax.backend_family == BackendFamily::TranspiledCLlvm,
+        "PipelineTaxonomy builder",
+    )?;
+
+    let full_stderr = concat!(
+        "unrelated warning line\n",
+        "nospace(CPU) 0.10 (elapsed)\n",
+        "no_elapsed_suffix 0.10 (CPU) trailing\n",
+        "   0.10 (CPU) 0.11 (elapsed)\n",
+        "Front end time                       bad (CPU)       0.12 (elapsed)\n",
+        "Front end time                      -1.0 (CPU)       0.12 (elapsed)\n",
+        "Front end time                      0.12 (CPU)       bad (elapsed)\n",
+        "Front end time                      0.12 (CPU)       -1.0 (elapsed)\n",
+        "Other phase                         0.01 (CPU)       0.02 (elapsed)\n",
+        "Front end time                      0.14 (CPU)       0.15 (elapsed)\n",
+        "Back end time                       0.42 (CPU)       0.45 (elapsed)\n",
+        "Total compilation time              0.56 (CPU)       0.60 (elapsed)\n",
+    );
+    let parsed_full =
+        parse_edg_timing_stderr(full_stderr).ok_or_else(|| Error::ConfigValidation {
+            message: "expected Some(EdgPhaseBreakdown)".to_string(),
+        })?;
+    check(
+        (parsed_full.fe_cpu_s.get() - 0.14).abs() < 1e-9
+            && (parsed_full.fe_wall_s.get() - 0.15).abs() < 1e-9
+            && parsed_full.be_cpu_s.map(DurationSeconds::get) == Some(0.42)
+            && parsed_full.be_wall_s.map(DurationSeconds::get) == Some(0.45)
+            && parsed_full.total_cpu_s.map(DurationSeconds::get) == Some(0.56)
+            && parsed_full.total_wall_s.map(DurationSeconds::get) == Some(0.60),
+        "parse_edg_timing_stderr full FE+BE+Total",
+    )?;
+    let parsed_fe_only = parse_edg_timing_stderr(
+        "Front end time                      0.09 (CPU)       0.10 (elapsed)\n",
+    )
+    .ok_or_else(|| Error::ConfigValidation {
+        message: "expected FE-only EdgPhaseBreakdown".to_string(),
+    })?;
+    check(
+        parsed_fe_only.be_cpu_s.is_none()
+            && parse_edg_timing_stderr("Back end time 0.42 (CPU) 0.45 (elapsed)\n").is_none(),
+        "parse_edg_timing_stderr FE-only Some and missing-FE None",
+    )?;
+    Ok(())
+}
+
+/// Tests `AheadOfTime` (`object_compile_template`), `FrontendOnly`, and `DirectInterpret` compile plans and `TestKind` support.
+#[test]
+fn aot_and_frontend_only_compile_plans_and_test_kinds() -> Result<()> {
+    let linux = PlatformInfo::from_os_and_arch("linux", "x86_64");
+    let tname = TestName::try_new("coro")?;
+
+    // AOT with default and custom object_compile_template
+    let mut aot_spec = CompilerSpec::custom_aot(
+        CompilerId::try_new("edg-llvm")?,
+        CompilerDisplayName::try_new("EDG + LLVM")?,
+        LanguageId::c(),
+        BinaryName::try_new("cpfe")?,
+    )
+    .with_version_exclude("Apple clang")
+    .with_taxonomy(PipelineTaxonomy::new(
+        CompilerFrontend::Edg,
+        BackendFamily::Llvm,
+    ))
+    .with_phase_timing_flag(CommandArg::try_new("--timing")?);
+    let aot_disc = DiscoveredCompiler::new(
+        aot_spec.clone(),
+        PathBuf::from("/bin/cpfe"),
+        None,
+        DetectedVersion::try_from_probe_output("edg 6.7")?,
+    );
+    check(
+        aot_disc.spec.mode.supports_test_kind(TestKind::Executable)
+            && aot_disc
+                .spec
+                .mode
+                .supports_test_kind(TestKind::ObjectCompileOnly)
+            && !aot_disc
+                .spec
+                .mode
+                .supports_test_kind(TestKind::FrontendSyntaxOnly)
+            && !aot_disc.spec.mode.is_frontend_only()
+            && aot_disc
+                .artifact_filename_for_kind(&tname, TestKind::ObjectCompileOnly, &linux)
+                .as_deref()
+                == Some("coro.o")
+            && aot_disc
+                .artifact_filename_for_kind(&tname, TestKind::FrontendSyntaxOnly, &linux)
+                .is_none(),
+        "AOT supports_test_kind and artifact_filename_for_kind",
+    )?;
+    check(
+        matches!(
+            aot_disc.build_compile_plan(
+                OptimizationProfile::Release,
+                TestKind::ObjectCompileOnly,
+                &tname,
+                &[],
+                Path::new("/b/coro.c"),
+                Path::new("/tmp/coro.o"),
+                Path::new("/tmp"),
+            )?,
+            CompilePlan::SingleStage(_)
+        ) && matches!(
+            aot_disc.build_compile_plan(
+                OptimizationProfile::Release,
+                TestKind::FrontendSyntaxOnly,
+                &tname,
+                &[],
+                Path::new("/b/coro.c"),
+                Path::new("/tmp/unused.out"),
+                Path::new("/tmp"),
+            )?,
+            CompilePlan::SingleStage(_)
+        ),
+        "AOT default ObjectCompileOnly and FrontendSyntaxOnly plans",
+    )?;
+    if let ExecutionMode::AheadOfTime {
+        object_compile_template,
+        ..
+    } = &mut aot_spec.mode
+    {
+        *object_compile_template = Some(vec![
+            "-c".to_string(),
+            "{input}".to_string(),
+            "-o".to_string(),
+            "{output}".to_string(),
+        ]);
+    }
+    let aot_custom_obj = DiscoveredCompiler::new(
+        aot_spec,
+        PathBuf::from("/bin/cpfe"),
+        None,
+        DetectedVersion::try_from_probe_output("edg 6.7")?,
+    );
+    check(
+        matches!(
+            aot_custom_obj.build_compile_plan(
+                OptimizationProfile::Default,
+                TestKind::ObjectCompileOnly,
+                &tname,
+                &[],
+                Path::new("/b/coro.c"),
+                Path::new("/tmp/coro.o"),
+                Path::new("/tmp"),
+            )?,
+            CompilePlan::SingleStage(_)
+        ),
+        "AOT custom object_compile_template",
+    )?;
+    Ok(())
+}
+
+/// Tests `TranspiledAheadOfTime` two-stage compile plans, custom `stage2_object_template`, and run commands.
+#[test]
+fn transpiled_ahead_of_time_compile_plans_and_run_commands() -> Result<()> {
+    let linux = PlatformInfo::from_os_and_arch("linux", "x86_64");
+    let tname = TestName::try_new("coro")?;
+    let tax = PipelineTaxonomy::new(CompilerFrontend::Edg, BackendFamily::TranspiledCLlvm);
+    let mut trans_spec = CompilerSpec {
+        id: CompilerId::try_new("edg-c-clang")?,
+        name: CompilerDisplayName::try_new("EDG C + Clang")?,
+        language: LanguageId::c(),
+        binaries: vec![BinaryName::try_new("cpfe")?],
+        version_args: vec![CommandArg::try_new("--version")?],
+        version_match: None,
+        version_exclude: None,
+        version_strategy: compiler_benchmarks::VersionProbeStrategy::CliBanner,
+        source: None,
+        taxonomy: Some(tax),
+        phase_timing_flag: None,
+        mode: ExecutionMode::TranspiledAheadOfTime {
+            stage1_template: vec![
+                "--backend=c".to_string(),
+                "{input}".to_string(),
+                "-o".to_string(),
+                "{intermediate}".to_string(),
+            ],
+            intermediate_extension: "int.c".to_string(),
+            downstream_binaries: vec![BinaryName::try_new("clang")?],
+            downstream_version_exclude: None,
+            stage2_compile_template: vec![
+                "{profile_flags}".to_string(),
+                "{intermediate}".to_string(),
+                "-o".to_string(),
+                "{output}".to_string(),
+            ],
+            stage2_object_template: None,
+            run_template: vec!["{program_args}".to_string()],
+        },
+        profiles: BTreeMap::new(),
+    };
+    let trans_no_ds = DiscoveredCompiler::new(
+        trans_spec.clone(),
+        PathBuf::from("/bin/cpfe"),
+        None,
+        DetectedVersion::try_from_probe_output("edg 6.7")?,
+    );
+    check(
+        trans_no_ds
+            .build_compile_plan(
+                OptimizationProfile::Release,
+                TestKind::Executable,
+                &tname,
+                &[],
+                Path::new("/b/coro.c"),
+                Path::new("/tmp/coro"),
+                Path::new("/tmp"),
+            )
+            .is_err(),
+        "TranspiledAheadOfTime without downstream_executable errors",
+    )?;
+    let trans_disc = trans_no_ds.with_downstream_executable(PathBuf::from("/usr/bin/clang"));
+    verify_transpiled_disc_plans(&trans_disc, &tname, &linux)?;
+
+    if let ExecutionMode::TranspiledAheadOfTime {
+        intermediate_extension,
+        stage2_object_template,
+        ..
+    } = &mut trans_spec.mode
+    {
+        *intermediate_extension = "int.cpp".to_string();
+        *stage2_object_template = Some(vec![
+            "-c".to_string(),
+            "{intermediate}".to_string(),
+            "-o".to_string(),
+            "{output}".to_string(),
+        ]);
+    }
+    let mut trans_custom = DiscoveredCompiler::new(
+        trans_spec,
+        PathBuf::from("/bin/cpfe-cp"),
+        None,
+        DetectedVersion::try_from_probe_output("edg 6.7")?,
+    )
+    .with_downstream_executable(PathBuf::from("/usr/bin/clang++"));
+    trans_custom.extra_compile_args = vec![CommandArg::try_new("--c++20")?];
+    check(
+        matches!(
+            trans_custom.build_compile_plan(
+                OptimizationProfile::Release,
+                TestKind::ObjectCompileOnly,
+                &tname,
+                &[],
+                Path::new("/b/coro.cpp"),
+                Path::new("/tmp/coro.o"),
+                Path::new("/tmp"),
+            )?,
+            CompilePlan::TwoStage { intermediate_path, .. }
+                if intermediate_path.to_string_lossy().ends_with("coro.int.cpp")
+        ),
+        "TranspiledAheadOfTime custom stage2_object_template",
+    )?;
+    Ok(())
+}
+
+/// Verifies artifact naming, two-stage plans, and run commands on a resolved `TranspiledAheadOfTime` compiler.
+///
+/// # Arguments
+///
+/// * `trans_disc` - Discovered transpiler pipeline.
+/// * `tname` - Test name.
+/// * `linux` - Platform descriptor.
+///
+/// # Errors
+///
+/// Returns [`Error`] if any plan or assertion fails.
+fn verify_transpiled_disc_plans(
+    trans_disc: &DiscoveredCompiler,
+    tname: &TestName,
+    linux: &PlatformInfo,
+) -> Result<()> {
+    check(
+        trans_disc
+            .artifact_filename_for_kind(tname, TestKind::Executable, linux)
+            .as_deref()
+            == Some("coro")
+            && trans_disc
+                .artifact_filename_for_kind(tname, TestKind::ObjectCompileOnly, linux)
+                .as_deref()
+                == Some("coro.o")
+            && trans_disc
+                .build_compile_command(
+                    OptimizationProfile::Release,
+                    &[],
+                    Path::new("/b/coro.c"),
+                    Path::new("/tmp/coro"),
+                    Path::new("/tmp"),
+                )?
+                .is_some()
+            && matches!(
+                trans_disc.build_compile_plan(
+                    OptimizationProfile::Release,
+                    TestKind::Executable,
+                    tname,
+                    &[],
+                    Path::new("/b/coro.c"),
+                    Path::new("/tmp/coro"),
+                    Path::new("/tmp"),
+                )?,
+                CompilePlan::TwoStage { .. }
+            )
+            && matches!(
+                trans_disc.build_compile_plan(
+                    OptimizationProfile::Release,
+                    TestKind::ObjectCompileOnly,
+                    tname,
+                    &[],
+                    Path::new("/b/coro.c"),
+                    Path::new("/tmp/coro.o"),
+                    Path::new("/tmp"),
+                )?,
+                CompilePlan::TwoStage { .. }
+            )
+            && trans_disc
+                .build_run_command(
+                    OptimizationProfile::Release,
+                    Path::new("/b/coro.c"),
+                    Some(Path::new("/tmp/coro")),
+                    &[],
+                    None,
+                    Path::new("/tmp"),
+                )?
+                .program
+                == Path::new("/tmp/coro")
+            && trans_disc
+                .build_run_command(
+                    OptimizationProfile::Release,
+                    Path::new("/b/coro.c"),
+                    None,
+                    &[],
+                    None,
+                    Path::new("/tmp"),
+                )
+                .is_err(),
+        "TranspiledAheadOfTime plans and run command",
+    )
+}
+
+/// Tests `FrontendOnly` plans, `Interpreter` `NoCompile` plans, and template error propagation in `build_compile_plan`.
+#[test]
+fn frontend_only_and_compile_plan_template_error_propagation() -> Result<()> {
+    let linux = PlatformInfo::from_os_and_arch("linux", "x86_64");
+    let tname = TestName::try_new("coro")?;
+    let fe_spec = CompilerSpec {
+        id: CompilerId::try_new("edg-fe-cpp")?,
+        name: CompilerDisplayName::try_new("EDG FE")?,
+        language: LanguageId::cpp(),
+        binaries: vec![BinaryName::try_new("edg++")?],
+        version_args: vec![CommandArg::try_new("--version")?],
+        version_match: None,
+        version_exclude: None,
+        version_strategy: compiler_benchmarks::VersionProbeStrategy::CliBanner,
+        source: None,
+        taxonomy: None,
+        phase_timing_flag: None,
+        mode: ExecutionMode::FrontendOnly {
+            check_template: vec!["-fsyntax-only".to_string(), "{input}".to_string()],
+        },
+        profiles: BTreeMap::new(),
+    };
+    let fe_disc = DiscoveredCompiler::new(
+        fe_spec,
+        PathBuf::from("/bin/edg++"),
+        None,
+        DetectedVersion::try_from_probe_output("edg 6.7")?,
+    );
+    check(
+        fe_disc.spec.mode.is_frontend_only()
+            && !fe_disc.spec.mode.supports_test_kind(TestKind::Executable)
+            && fe_disc
+                .spec
+                .mode
+                .supports_test_kind(TestKind::ObjectCompileOnly)
+            && fe_disc
+                .spec
+                .mode
+                .supports_test_kind(TestKind::FrontendSyntaxOnly)
+            && fe_disc
+                .artifact_filename_for_kind(&tname, TestKind::FrontendSyntaxOnly, &linux)
+                .is_none()
+            && fe_disc
+                .artifact_filename_for_kind(&tname, TestKind::ObjectCompileOnly, &linux)
+                .is_none()
+            && matches!(
+                fe_disc.build_compile_plan(
+                    OptimizationProfile::Release,
+                    TestKind::FrontendSyntaxOnly,
+                    &tname,
+                    &[],
+                    Path::new("/b/coro.cpp"),
+                    Path::new("/tmp/unused.out"),
+                    Path::new("/tmp"),
+                )?,
+                CompilePlan::SingleStage(_)
+            )
+            && fe_disc
+                .build_run_command(
+                    OptimizationProfile::Release,
+                    Path::new("/b/coro.cpp"),
+                    None,
+                    &[],
+                    None,
+                    Path::new("/tmp"),
+                )
+                .is_err(),
+        "FrontendOnly mode plans, supports_test_kind, and build_run_command error",
+    )?;
+    verify_compile_plan_template_errors(fe_disc.spec)?;
+    Ok(())
+}
+
+/// Tests `Interpreter` `NoCompile` plans and `BenchmarkTest` `with_kind`/`with_skipped_compiler` builders.
+#[test]
+fn interpreter_no_compile_plan_and_test_builders() -> Result<()> {
+    let tname = TestName::try_new("coro")?;
+
+    let interp_spec = CompilerSpec::custom_interpreter(
+        CompilerId::try_new("my-r")?,
+        CompilerDisplayName::try_new("My R")?,
+        LanguageId::r(),
+        BinaryName::try_new("Rscript")?,
+    );
+    let interp_disc = DiscoveredCompiler::new(
+        interp_spec,
+        PathBuf::from("/bin/Rscript"),
+        None,
+        DetectedVersion::try_from_probe_output("4.4")?,
+    );
+    check(
+        !interp_disc
+            .spec
+            .mode
+            .supports_test_kind(TestKind::ObjectCompileOnly)
+            && !interp_disc
+                .spec
+                .mode
+                .supports_test_kind(TestKind::FrontendSyntaxOnly)
+            && matches!(
+                interp_disc.build_compile_plan(
+                    OptimizationProfile::Default,
+                    TestKind::ObjectCompileOnly,
+                    &tname,
+                    &[],
+                    Path::new("/b/fib.R"),
+                    Path::new("/tmp/unused.out"),
+                    Path::new("/tmp"),
+                )?,
+                CompilePlan::NoCompile
+            ),
+        "Interpreter supports_test_kind and NoCompile plan",
+    )?;
+
+    let bt = BenchmarkTest::new(tname)
+        .with_kind(TestKind::ObjectCompileOnly)
+        .with_skipped_compiler(CompilerId::try_new("edgxx-c-clang")?);
+    check(
+        bt.kind == TestKind::ObjectCompileOnly && bt.skip_compilers.len() == 1,
+        "BenchmarkTest::with_kind and with_skipped_compiler",
+    )
+}
+
+/// Exercises template placeholder error propagation in `build_compile_plan` across `FrontendOnly`, `BytecodeVm`, and `TranspiledAheadOfTime`.
+///
+/// # Arguments
+///
+/// * `base_fe_spec` - Base `FrontendOnly` specification mutated for error testing.
+///
+/// # Errors
+///
+/// Returns [`Error::ConfigValidation`] if any malformed template fails to return `Err`.
+fn verify_compile_plan_template_errors(base_fe_spec: CompilerSpec) -> Result<()> {
+    let tname = TestName::try_new("coro")?;
+    let p_in = Path::new("/b/coro.cpp");
+    let p_out = Path::new("/tmp/out");
+    let p_wd = Path::new("/tmp");
+
+    let bad_fe = DiscoveredCompiler::new(
+        CompilerSpec {
+            mode: ExecutionMode::FrontendOnly {
+                check_template: vec!["{bad}".to_string()],
+            },
+            ..base_fe_spec
+        },
+        PathBuf::from("/bin/edg++"),
+        None,
+        DetectedVersion::try_from_probe_output("edg 6.7")?,
+    );
+    let mut bad_vm_spec = CompilerSpec::custom_bytecode_vm(
+        CompilerId::try_new("bad-vm")?,
+        CompilerDisplayName::try_new("Bad VM")?,
+        LanguageId::ocaml(),
+        BinaryName::try_new("ocamlc")?,
+        BinaryName::try_new("ocamlrun")?,
+    );
+    if let ExecutionMode::BytecodeVm {
+        compile_template, ..
+    } = &mut bad_vm_spec.mode
+    {
+        *compile_template = vec!["{bad}".to_string()];
+    }
+    let bad_vm = DiscoveredCompiler::new(
+        bad_vm_spec,
+        PathBuf::from("/bin/ocamlc"),
+        Some(PathBuf::from("/bin/ocamlrun")),
+        DetectedVersion::try_from_probe_output("5.3")?,
+    );
+    check(
+        bad_fe
+            .build_compile_plan(
+                OptimizationProfile::Release,
+                TestKind::FrontendSyntaxOnly,
+                &tname,
+                &[],
+                p_in,
+                p_out,
+                p_wd,
+            )
+            .is_err()
+            && bad_vm
+                .build_compile_plan(
+                    OptimizationProfile::Default,
+                    TestKind::Executable,
+                    &tname,
+                    &[],
+                    p_in,
+                    p_out,
+                    p_wd,
+                )
+                .is_err(),
+        "FrontendOnly and BytecodeVm bad templates propagate error",
+    )?;
+    verify_transpiled_template_errors(&tname, p_in, p_out, p_wd)
+}
+
+/// Exercises malformed Stage-1 and Stage-2 template error propagation in `TranspiledAheadOfTime`.
+///
+/// # Arguments
+///
+/// * `tname` - Test name.
+/// * `p_in` - Input source path.
+/// * `p_out` - Output artifact path.
+/// * `p_wd` - Working directory path.
+///
+/// # Errors
+///
+/// Returns [`Error::ConfigValidation`] if malformed templates do not return `Err`.
+fn verify_transpiled_template_errors(
+    tname: &TestName,
+    p_in: &Path,
+    p_out: &Path,
+    p_wd: &Path,
+) -> Result<()> {
+    for (s1_tpl, s2_tpl) in [("{bad}", "{output}"), ("{input}", "{bad}")] {
+        let bad_trans = DiscoveredCompiler::new(
+            CompilerSpec {
+                id: CompilerId::try_new("bad-trans")?,
+                name: CompilerDisplayName::try_new("Bad Trans")?,
+                language: LanguageId::c(),
+                binaries: vec![BinaryName::try_new("cpfe")?],
+                version_args: vec![CommandArg::try_new("--version")?],
+                version_match: None,
+                version_exclude: None,
+                version_strategy: compiler_benchmarks::VersionProbeStrategy::CliBanner,
+                source: None,
+                taxonomy: None,
+                phase_timing_flag: None,
+                mode: ExecutionMode::TranspiledAheadOfTime {
+                    stage1_template: vec![s1_tpl.to_string()],
+                    intermediate_extension: "int.c".to_string(),
+                    downstream_binaries: vec![BinaryName::try_new("clang")?],
+                    downstream_version_exclude: None,
+                    stage2_compile_template: vec![s2_tpl.to_string()],
+                    stage2_object_template: None,
+                    run_template: Vec::new(),
+                },
+                profiles: BTreeMap::new(),
+            },
+            PathBuf::from("/bin/cpfe"),
+            None,
+            DetectedVersion::try_from_probe_output("edg 6.7")?,
+        )
+        .with_downstream_executable(PathBuf::from("/usr/bin/clang"));
+        check(
+            bad_trans
+                .build_compile_plan(
+                    OptimizationProfile::Release,
+                    TestKind::Executable,
+                    tname,
+                    &[],
+                    p_in,
+                    p_out,
+                    p_wd,
+                )
+                .is_err(),
+            "TranspiledAheadOfTime bad stage1/stage2 template propagates error",
+        )?;
+    }
     Ok(())
 }

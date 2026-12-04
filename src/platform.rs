@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ArchiveFormat, BinaryName, EnvVarName, LanguageId, ReleaseAssetName, TestName};
+use crate::types::{
+    ArchiveFormat, BinaryName, EnvVarName, LanguageId, ReleaseAssetName, ReleaseAssetPrefix,
+    TestName,
+};
 
 /// Operating system family of the benchmark host.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -346,6 +349,9 @@ impl PlatformInfo {
                 0,
                 PathBuf::from("/Library/Frameworks/R.framework/Resources/bin"),
             );
+        } else if lang == "c" || lang == "cpp" {
+            dirs.insert(0, PathBuf::from("/usr/local/opt/llvm/bin"));
+            dirs.insert(0, PathBuf::from("/opt/homebrew/opt/llvm/bin"));
         }
         dirs
     }
@@ -383,6 +389,27 @@ impl PlatformInfo {
             (OsKind::MacOs, ArchKind::X86_64) => Some("x86_64-apple-darwin"),
             (OsKind::Other(_), _) | (_, ArchKind::Other(_)) => None,
         }
+    }
+
+    /// Returns ordered lowercase platform tokens matched against GitHub Release asset filenames.
+    ///
+    /// Includes the canonical Rust target triple (when defined) plus `<os>-<arch>` slugs used by
+    /// CMake/CPack multi-OS workflows (including `"windows-arm64"` on `Windows/Aarch64`).
+    ///
+    /// # Returns
+    ///
+    /// Returns lowercase platform substrings for release archive matching.
+    #[must_use]
+    pub fn release_platform_tokens(&self) -> Vec<String> {
+        let mut tokens = Vec::with_capacity(3);
+        if let Some(triple) = self.rust_target_triple() {
+            tokens.push(triple.to_string());
+        }
+        tokens.push(self.os_arch_slug());
+        if self.os == OsKind::Windows && self.arch == ArchKind::Aarch64 {
+            tokens.push("windows-arm64".to_string());
+        }
+        tokens
     }
 
     /// Returns archive formats in priority order for downloading pre-built release binaries on this OS.
@@ -560,20 +587,116 @@ pub fn select_release_archive_asset_by<'a, T, F>(
 where
     F: Fn(&T) -> &ReleaseAssetName,
 {
-    let triple_lower = target_triple.trim().to_ascii_lowercase();
-    for wanted_fmt in preferred_formats {
-        for item in items {
-            let lower = name_of(item).as_str().to_ascii_lowercase();
-            let is_source = lower.contains("-src.") || lower.contains("source");
-            if !is_source
-                && lower.contains(&triple_lower)
-                && ArchiveFormat::from_filename(&lower) == Some(*wanted_fmt)
-            {
-                return Some((item, *wanted_fmt));
+    let triple_tokens = [target_triple.trim().to_ascii_lowercase()];
+    select_flavored_release_archive_asset_by(items, name_of, &triple_tokens, &[], preferred_formats)
+}
+
+/// Selects the highest-priority pre-built binary archive matching `platform_tokens`, optional
+/// multi-flavor `preferred_prefixes` (e.g., `["edgcpp+llvm+gcc", "edgcpp+llvm"]`), and `preferred_formats`.
+///
+/// Iterates `preferred_prefixes` outer-first so a unified multi-backend archive (`edgcpp+llvm+gcc`)
+/// is shared across all pipelines whenever published, while falling back to single-flavor archives.
+///
+/// # Arguments
+///
+/// * `items` - Slice of release asset records.
+/// * `name_of` - Projection returning the [`ReleaseAssetName`] for each item.
+/// * `platform_tokens` - Lowercase target triple or `<os>-<arch>` substrings accepted for the host.
+/// * `preferred_prefixes` - Optional ordered flavor prefixes (`<prefix>-...`); empty accepts any prefix.
+/// * `preferred_formats` - Ordered archive format preferences for the target OS.
+///
+/// # Returns
+///
+/// Returns `Some((&T, ArchiveFormat))` for the best matching binary archive, or `None` if none match.
+pub fn select_flavored_release_archive_asset_by<'a, T, F>(
+    items: &'a [T],
+    name_of: F,
+    platform_tokens: &[String],
+    preferred_prefixes: &[ReleaseAssetPrefix],
+    preferred_formats: &[ArchiveFormat],
+) -> Option<(&'a T, ArchiveFormat)>
+where
+    F: Fn(&T) -> &ReleaseAssetName,
+{
+    let names: Vec<&ReleaseAssetName> = items.iter().map(name_of).collect();
+    find_matching_asset_index(
+        &names,
+        platform_tokens,
+        preferred_prefixes,
+        preferred_formats,
+    )
+    .and_then(|(idx, fmt)| items.get(idx).map(|item| (item, fmt)))
+}
+
+/// Locates the index and archive format of the best matching release asset in `names`.
+///
+/// # Arguments
+///
+/// * `names` - Slice of candidate [`ReleaseAssetName`] references.
+/// * `platform_tokens` - Lowercase target triple or `<os>-<arch>` substrings accepted for the host.
+/// * `preferred_prefixes` - Optional ordered flavor prefixes (`<prefix>-...`); empty accepts any prefix.
+/// * `preferred_formats` - Ordered archive format preferences for the target OS.
+///
+/// # Returns
+///
+/// Returns `Some((index, ArchiveFormat))` for the best matching binary archive, or `None` if none match.
+fn find_matching_asset_index(
+    names: &[&ReleaseAssetName],
+    platform_tokens: &[String],
+    preferred_prefixes: &[ReleaseAssetPrefix],
+    preferred_formats: &[ArchiveFormat],
+) -> Option<(usize, ArchiveFormat)> {
+    let prefix_filters: Vec<Option<String>> = if preferred_prefixes.is_empty() {
+        vec![None]
+    } else {
+        preferred_prefixes
+            .iter()
+            .map(|p| Some(format!("{}-", p.as_str())))
+            .collect()
+    };
+
+    for prefix_dash in &prefix_filters {
+        for wanted_fmt in preferred_formats {
+            for (idx, asset_name) in names.iter().enumerate() {
+                if asset_matches_criteria(
+                    asset_name,
+                    prefix_dash.as_deref(),
+                    platform_tokens,
+                    *wanted_fmt,
+                ) {
+                    return Some((idx, *wanted_fmt));
+                }
             }
         }
     }
     None
+}
+
+/// Evaluates whether a single `asset_name` satisfies flavor prefix, platform token, and binary archive rules.
+///
+/// # Arguments
+///
+/// * `asset_name` - Candidate release asset filename.
+/// * `prefix_dash` - Optional required `<prefix>-` lowercase prefix.
+/// * `platform_tokens` - Lowercase target triple or `<os>-<arch>` substrings accepted for the host.
+/// * `wanted_fmt` - Required [`ArchiveFormat`].
+///
+/// # Returns
+///
+/// Returns `true` if `asset_name` is a non-source binary archive matching all criteria.
+fn asset_matches_criteria(
+    asset_name: &ReleaseAssetName,
+    prefix_dash: Option<&str>,
+    platform_tokens: &[String],
+    wanted_fmt: ArchiveFormat,
+) -> bool {
+    let lower = asset_name.as_str().to_ascii_lowercase();
+    let is_source = lower.contains("-src.") || lower.contains("source");
+    let prefix_ok = prefix_dash.is_none_or(|p| lower.starts_with(p));
+    let token_ok = platform_tokens
+        .iter()
+        .any(|tok| !tok.is_empty() && lower.contains(tok));
+    !is_source && prefix_ok && token_ok && ArchiveFormat::from_filename(&lower) == Some(wanted_fmt)
 }
 
 /// Normalizes Windows `\r\n` line endings to `\n` for portable cross-platform output comparison.

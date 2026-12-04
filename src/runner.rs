@@ -11,20 +11,24 @@ use crate::backend::{MeasurementBackend, TimingConfig, resolve_backend};
 use crate::catalog::CompilerCatalog;
 use crate::error::{Error, Result};
 use crate::io::{FileSystem, StdFileSystem};
-use crate::model::{BenchmarkSuite, BenchmarkTest, DiscoveredCompiler};
+use crate::model::{
+    BenchmarkSuite, BenchmarkTest, CompilePlan, DiscoveredCompiler, EdgPhaseBreakdown,
+    parse_edg_timing_stderr,
+};
 use crate::platform::PlatformInfo;
-use crate::process::{OsProcessRunner, OsSystemProbe, ProcessRunner, SystemProbe};
+use crate::process::{CommandSpec, OsProcessRunner, OsSystemProbe, ProcessRunner, SystemProbe};
 use crate::report::{
     BenchmarkReport, CompilerBenchmarkRecord, EnvironmentMetadata, InstalledCompilerSummary,
     REPORT_SCHEMA_VERSION, TestReportGroup,
 };
-use crate::stats::{PhaseStats, RelativeComparison};
+use crate::stats::{MetricSummary, PhaseStats, RelativeComparison};
 use crate::toolchain::http::{ArchiveExtractor, EnvLookup, ReleaseHttpClient};
 use crate::toolchain::{DiscoveryConfig, ResolverContext, with_process_backed_resolver};
 use crate::types::{
-    BackendSelection, ByteSize, CommandArg, CompilerId, DurationSeconds, ExitStatusCode,
-    LanguageId, OptimizationProfile, RunCount, RunScope, TargetBuildProfilePreference, TestName,
-    VerificationPolicy, WarmupCount,
+    BackendFamily, BackendSelection, ByteSize, CommandArg, CompilerFrontend, CompilerId,
+    DurationSeconds, ExitStatusCode, LanguageId, OptimizationProfile, OptimizerFamily, RunCount,
+    RunScope, TargetBuildProfilePreference, TestKind, TestName, TranspileStage, VerificationPolicy,
+    WarmupCount,
 };
 
 /// Execution, filtering, profile, and statistical parameters for a benchmark run.
@@ -322,15 +326,21 @@ impl<'a> BenchmarkHarness<'a> {
         for test in &selected_tests {
             let mut records = Vec::new();
             for compiler in &active_compilers {
+                if test.skip_compilers.contains(&compiler.spec.id)
+                    || !compiler.spec.mode.supports_test_kind(test.kind)
+                {
+                    continue;
+                }
                 if let Some(source_path) = test.sources.get(&compiler.spec.language) {
                     let record =
                         self.execute_single(test, source_path, compiler, maybe_backend.as_deref())?;
                     records.push(record);
                 }
             }
-            populate_relative_rankings(&mut records);
+            populate_relative_rankings(test.kind, &mut records);
             test_groups.push(TestReportGroup {
                 test_name: test.name.clone(),
+                test_kind: test.kind,
                 records,
             });
         }
@@ -344,6 +354,7 @@ impl<'a> BenchmarkHarness<'a> {
                 executable: c.executable.clone(),
                 version: c.version.clone(),
                 origin: c.origin.clone(),
+                taxonomy: c.spec.taxonomy,
             })
             .collect();
 
@@ -505,10 +516,10 @@ impl<'a> BenchmarkHarness<'a> {
             .as_deref()
             .map(resolve_for_scratch_workspace);
         let artifact_path = compiler
-            .artifact_filename(&test.name, &self.platform)
+            .artifact_filename_for_kind(&test.name, test.kind, &self.platform)
             .map(|fname| workspace.path().join(fname));
 
-        let (compile_stats, artifact_size_bytes) = self.run_compile_phase(
+        let compile_outcome = self.run_compile_phase(
             test,
             &resolved_source,
             compiler,
@@ -518,28 +529,37 @@ impl<'a> BenchmarkHarness<'a> {
             &timing,
         )?;
 
-        let run_cmd = compiler.build_run_command(
-            self.config.profile,
-            &resolved_source,
-            artifact_path.as_deref(),
-            &test.program_args,
-            resolved_stdin.as_deref(),
-            workspace.path(),
-        )?;
+        let (verified, execution_stats) = match test.kind {
+            TestKind::Executable => {
+                let run_cmd = compiler.build_run_command(
+                    self.config.profile,
+                    &resolved_source,
+                    artifact_path.as_deref(),
+                    &test.program_args,
+                    resolved_stdin.as_deref(),
+                    workspace.path(),
+                )?;
 
-        let verified = match self.config.verification {
-            VerificationPolicy::VerifyOutput => {
-                let out = self.runner.run_captured(&run_cmd)?;
-                let expectation = test.expectation_for(&compiler.spec.language);
-                expectation.verify(&compiler.spec.id, &test.name, &out)?;
-                true
+                let is_verified = match self.config.verification {
+                    VerificationPolicy::VerifyOutput => {
+                        let out = self.runner.run_captured(&run_cmd)?;
+                        let expectation = test.expectation_for(&compiler.spec.language);
+                        expectation.verify(&compiler.spec.id, &test.name, &out)?;
+                        true
+                    }
+                    VerificationPolicy::SkipVerification => false,
+                };
+
+                let exec_stats = match backend {
+                    Some(b) => Some(b.measure(&run_cmd, &timing)?),
+                    None => None,
+                };
+                (is_verified, exec_stats)
             }
-            VerificationPolicy::SkipVerification => false,
-        };
-
-        let execution_stats = match backend {
-            Some(b) => Some(b.measure(&run_cmd, &timing)?),
-            None => None,
+            TestKind::ObjectCompileOnly | TestKind::FrontendSyntaxOnly => (
+                self.config.verification == VerificationPolicy::VerifyOutput,
+                None,
+            ),
         };
 
         Ok(CompilerBenchmarkRecord {
@@ -548,37 +568,46 @@ impl<'a> BenchmarkHarness<'a> {
             compiler_version: compiler.version.clone(),
             compiler_origin: compiler.origin.kind(),
             language: compiler.spec.language.clone(),
+            taxonomy: compiler.spec.taxonomy,
             profile: self.config.profile,
             verified,
-            artifact_size_bytes,
-            compile_stats,
+            artifact_size_bytes: compile_outcome.artifact_size_bytes,
+            intermediate_size_bytes: compile_outcome.intermediate_size_bytes,
+            compile_stats: compile_outcome.compile_stats,
+            stage1_compile_stats: compile_outcome.stage1_compile_stats,
+            stage2_compile_stats: compile_outcome.stage2_compile_stats,
+            edg_phase_breakdown: compile_outcome.edg_phase_breakdown,
             execution_stats,
             relative_compile_within_language: None,
             relative_compile_overall: None,
+            relative_compile_within_frontend: None,
+            relative_compile_within_optimizer: None,
             relative_exec_within_language: None,
             relative_exec_overall: None,
+            relative_exec_within_frontend: None,
+            relative_exec_within_optimizer: None,
         })
     }
 
-    /// Executes the optional compilation and artifact byte-size inspection phases.
+    /// Executes single-stage, two-stage transpiler, or frontend-only compilation and byte-size checks.
     ///
     /// # Arguments
     ///
     /// * `test` - Benchmark test being compiled.
     /// * `source_path` - Path to source file.
     /// * `compiler` - Compiler under test.
-    /// * `artifact_path` - Optional target path for compiled artifact (`None` for interpreters).
+    /// * `artifact_path` - Optional target path for compiled artifact (`None` for interpreters and syntax-only).
     /// * `working_dir` - Isolated scratch directory.
     /// * `backend` - Optional timing backend (`Some` in `FullBenchmark`).
     /// * `timing` - Timing loop configuration.
     ///
     /// # Returns
     ///
-    /// Returns `(compile_stats, artifact_size_bytes)`.
+    /// Returns [`CompilePhaseOutcome`] containing stats, sizes, and optional EDG phase timings.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::CompilationFailed`] on non-zero compiler exit or I/O/backend errors.
+    /// Returns [`Error::CompilationFailed`] or [`Error::TranspilationStageFailed`] on non-zero compiler exit.
     #[allow(clippy::too_many_arguments)]
     fn run_compile_phase(
         &self,
@@ -589,97 +618,379 @@ impl<'a> BenchmarkHarness<'a> {
         working_dir: &Path,
         backend: Option<&dyn MeasurementBackend>,
         timing: &TimingConfig,
-    ) -> Result<(Option<PhaseStats>, Option<ByteSize>)> {
+    ) -> Result<CompilePhaseOutcome> {
         let unused_out = working_dir.join("unused.out");
         let out_path = artifact_path.unwrap_or(&unused_out);
-        let Some(compile_cmd) = compiler.build_compile_command(
+        let plan = compiler.build_compile_plan(
             self.config.profile,
+            test.kind,
+            &test.name,
             &self.config.extra_compile_flags,
             source_path,
             out_path,
             working_dir,
-        )?
-        else {
-            return Ok((None, None));
-        };
+        )?;
 
-        let preflight = self.runner.run_captured(&compile_cmd)?;
-        if preflight.exit_code != Some(ExitStatusCode::SUCCESS) {
-            return Err(Error::CompilationFailed {
+        match plan {
+            CompilePlan::NoCompile => Ok(CompilePhaseOutcome::default()),
+            CompilePlan::SingleStage(compile_cmd) => {
+                let preflight_cmd = with_optional_timing_flag(
+                    &compile_cmd,
+                    compiler.spec.phase_timing_flag.as_ref(),
+                );
+                let preflight = self.runner.run_captured(&preflight_cmd)?;
+                if preflight.exit_code != Some(ExitStatusCode::SUCCESS) {
+                    return Err(Error::CompilationFailed {
+                        compiler_id: compiler.spec.id.to_string(),
+                        test_name: test.name.to_string(),
+                        exit_code: preflight.exit_code.map(ExitStatusCode::get),
+                        stderr: preflight.stderr.trim().to_string(),
+                    });
+                }
+
+                let edg_phase_breakdown = compiler
+                    .spec
+                    .phase_timing_flag
+                    .as_ref()
+                    .and_then(|_| parse_edg_timing_stderr(&preflight.stderr));
+
+                let artifact_size_bytes = artifact_path
+                    .map(|target| self.fs.file_size(target))
+                    .transpose()?;
+                let compile_stats = match backend {
+                    Some(b) => Some(b.measure(&compile_cmd, timing)?),
+                    None => None,
+                };
+
+                Ok(CompilePhaseOutcome {
+                    compile_stats,
+                    stage1_compile_stats: None,
+                    stage2_compile_stats: None,
+                    artifact_size_bytes,
+                    intermediate_size_bytes: None,
+                    edg_phase_breakdown,
+                })
+            }
+            CompilePlan::TwoStage {
+                stage1,
+                intermediate_path,
+                stage2,
+            } => self.run_two_stage_compile_phase(
+                test,
+                compiler,
+                (&stage1, &intermediate_path, &stage2),
+                artifact_path,
+                backend,
+                timing,
+            ),
+        }
+    }
+
+    /// Executes a two-stage transpiler (`Stage 1` `.int.*` emission + `Stage 2` downstream compilation) phase.
+    ///
+    /// # Arguments
+    ///
+    /// * `test` - Benchmark test being compiled.
+    /// * `compiler` - Transpiler pipeline under test.
+    /// * `two_stage_plan` - `(stage1_cmd, intermediate_path, stage2_cmd)` built from [`CompilePlan::TwoStage`].
+    /// * `artifact_path` - Optional target path for compiled output artifact.
+    /// * `backend` - Optional timing backend (`Some` in `FullBenchmark`).
+    /// * `timing` - Timing loop configuration.
+    ///
+    /// # Returns
+    ///
+    /// Returns [`CompilePhaseOutcome`] with combined and per-stage stats, intermediate size, and EDG phase breakdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TranspilationStageFailed`] on Stage-1 or Stage-2 failure, or backend/I/O errors.
+    fn run_two_stage_compile_phase(
+        &self,
+        test: &BenchmarkTest,
+        compiler: &DiscoveredCompiler,
+        two_stage_plan: (&CommandSpec, &Path, &CommandSpec),
+        artifact_path: Option<&Path>,
+        backend: Option<&dyn MeasurementBackend>,
+        timing: &TimingConfig,
+    ) -> Result<CompilePhaseOutcome> {
+        let (first_cmd, intermediate_path, second_cmd) = two_stage_plan;
+        let stage1_preflight =
+            with_optional_timing_flag(first_cmd, compiler.spec.phase_timing_flag.as_ref());
+        let s1_out = self.runner.run_captured(&stage1_preflight)?;
+        if s1_out.exit_code != Some(ExitStatusCode::SUCCESS) {
+            return Err(Error::TranspilationStageFailed {
                 compiler_id: compiler.spec.id.to_string(),
                 test_name: test.name.to_string(),
-                exit_code: preflight.exit_code.map(ExitStatusCode::get),
-                stderr: preflight.stderr.trim().to_string(),
+                stage: TranspileStage::Stage1FrontendEmit,
+                exit_code: s1_out.exit_code.map(ExitStatusCode::get),
+                stderr: s1_out.stderr.trim().to_string(),
             });
         }
 
-        let size = self.fs.file_size(out_path)?;
-        let stats = match backend {
-            Some(b) => Some(b.measure(&compile_cmd, timing)?),
-            None => None,
+        let edg_phase_breakdown = compiler
+            .spec
+            .phase_timing_flag
+            .as_ref()
+            .and_then(|_| parse_edg_timing_stderr(&s1_out.stderr));
+        let intermediate_size_bytes = Some(self.fs.file_size(intermediate_path)?);
+
+        let s2_out = self.runner.run_captured(second_cmd)?;
+        if s2_out.exit_code != Some(ExitStatusCode::SUCCESS) {
+            return Err(Error::TranspilationStageFailed {
+                compiler_id: compiler.spec.id.to_string(),
+                test_name: test.name.to_string(),
+                stage: TranspileStage::Stage2DownstreamCompile,
+                exit_code: s2_out.exit_code.map(ExitStatusCode::get),
+                stderr: s2_out.stderr.trim().to_string(),
+            });
+        }
+
+        let artifact_size_bytes = artifact_path
+            .map(|target| self.fs.file_size(target))
+            .transpose()?;
+
+        let (compile_stats, stage1_compile_stats, stage2_compile_stats) = match backend {
+            Some(b) => {
+                let s1_stats = b.measure(first_cmd, timing)?;
+                let s2_stats = b.measure(second_cmd, timing)?;
+                let combined = PhaseStats::combine_sequential(&s1_stats, &s2_stats);
+                (Some(combined), Some(s1_stats), Some(s2_stats))
+            }
+            None => (None, None, None),
         };
-        Ok((stats, Some(size)))
+
+        Ok(CompilePhaseOutcome {
+            compile_stats,
+            stage1_compile_stats,
+            stage2_compile_stats,
+            artifact_size_bytes,
+            intermediate_size_bytes,
+            edg_phase_breakdown,
+        })
     }
 }
 
-/// Computes within-language and overall cross-language speedup ratios across `records`.
+/// Captured telemetry and byte sizes from [`BenchmarkHarness::run_compile_phase`].
+#[derive(Debug, Default)]
+struct CompilePhaseOutcome {
+    /// End-to-end compilation statistics (`Stage 1 + Stage 2` for two-stage transpilers).
+    compile_stats: Option<PhaseStats>,
+    /// Stage-1 transpiler statistics (`TranspiledAheadOfTime`).
+    stage1_compile_stats: Option<PhaseStats>,
+    /// Stage-2 downstream host compiler statistics (`TranspiledAheadOfTime`).
+    stage2_compile_stats: Option<PhaseStats>,
+    /// Final compiled binary/object/bytecode size in bytes.
+    artifact_size_bytes: Option<ByteSize>,
+    /// Generated `.int.c`/`.int.cpp` intermediate source size in bytes.
+    intermediate_size_bytes: Option<ByteSize>,
+    /// Parsed `cpfe --timing` front-end vs. back-end timing split.
+    edg_phase_breakdown: Option<EdgPhaseBreakdown>,
+}
+
+/// Prepends `timing_flag` (when `Some`) to a cloned preflight [`CommandSpec`] so statistical measurement
+/// loops never pay `--timing` formatting overhead.
 ///
 /// # Arguments
 ///
-/// * `records` - Mutable slice of benchmark records belonging to a single logical test.
-fn populate_relative_rankings(records: &mut [CompilerBenchmarkRecord]) {
-    let fastest_compile_all = records
-        .iter()
-        .filter_map(|r| r.compile_stats.as_ref().map(|s| s.wall_time_s))
-        .min_by(|a, b| a.mean.total_cmp(&b.mean));
+/// * `base` - Base compilation command.
+/// * `timing_flag` - Optional phase-timing CLI flag (e.g., `--timing`).
+///
+/// # Returns
+///
+/// Returns the preflight [`CommandSpec`].
+fn with_optional_timing_flag(base: &CommandSpec, timing_flag: Option<&CommandArg>) -> CommandSpec {
+    let mut cmd = base.clone();
+    if let Some(flag) = timing_flag {
+        cmd.args.insert(0, flag.clone());
+    }
+    cmd
+}
 
-    let fastest_exec_all = records
-        .iter()
-        .filter_map(|r| r.execution_stats.as_ref().map(|s| s.wall_time_s))
-        .min_by(|a, b| a.mean.total_cmp(&b.mean));
+/// Checks whether `rec` participates in full-codegen compile-time baselines for `test_kind`.
+///
+/// Excludes `FrontendOnly` syntax checkers when ranking `.o` object compilation on `ObjectCompileOnly`
+/// tests so code-generating compilers are never benchmarked against zero-codegen syntax checks.
+///
+/// # Arguments
+///
+/// * `test_kind` - Lifecycle kind of the test group.
+/// * `rec` - Candidate benchmark record.
+///
+/// # Returns
+///
+/// Returns `true` if `rec` is eligible as a full-codegen baseline.
+fn is_comparable_compile_baseline(test_kind: TestKind, rec: &CompilerBenchmarkRecord) -> bool {
+    test_kind == TestKind::FrontendSyntaxOnly
+        || rec
+            .taxonomy
+            .is_none_or(|tax| tax.backend_family != BackendFamily::FrontendOnly)
+}
 
-    let mut fastest_compile_by_lang: BTreeMap<LanguageId, crate::stats::MetricSummary> =
-        BTreeMap::new();
-    let mut fastest_exec_by_lang: BTreeMap<LanguageId, crate::stats::MetricSummary> =
-        BTreeMap::new();
+/// Inserts or updates the minimum-mean [`MetricSummary`] in `map` under `key`.
+///
+/// # Arguments
+///
+/// * `map` - Mutable baseline lookup table.
+/// * `key` - Grouping key (language, `(language, frontend)`, or `(language, optimizer)`).
+/// * `candidate` - Observed wall-time summary.
+fn record_min_summary<K: Ord>(
+    map: &mut BTreeMap<K, MetricSummary>,
+    key: K,
+    candidate: MetricSummary,
+) {
+    map.entry(key)
+        .and_modify(|cur| {
+            if candidate.mean < cur.mean {
+                *cur = candidate;
+            }
+        })
+        .or_insert(candidate);
+}
 
-    for rec in records.iter() {
+/// Minimum-mean baseline wall-time tables grouped across all factorial dimensions for a single test.
+#[derive(Debug, Default)]
+struct RankingBaselines {
+    /// Fastest comparable compile wall-time across all languages.
+    compile_all: Option<MetricSummary>,
+    /// Fastest execution wall-time across all languages.
+    exec_all: Option<MetricSummary>,
+    /// Fastest comparable compile wall-time per language.
+    compile_by_lang: BTreeMap<LanguageId, MetricSummary>,
+    /// Fastest execution wall-time per language.
+    exec_by_lang: BTreeMap<LanguageId, MetricSummary>,
+    /// Fastest comparable compile wall-time per `(language, frontend)`.
+    compile_by_fe: BTreeMap<(LanguageId, CompilerFrontend), MetricSummary>,
+    /// Fastest execution wall-time per `(language, frontend)`.
+    exec_by_fe: BTreeMap<(LanguageId, CompilerFrontend), MetricSummary>,
+    /// Fastest compile wall-time per `(language, optimizer_family)`.
+    compile_by_opt: BTreeMap<(LanguageId, OptimizerFamily), MetricSummary>,
+    /// Fastest execution wall-time per `(language, optimizer_family)`.
+    exec_by_opt: BTreeMap<(LanguageId, OptimizerFamily), MetricSummary>,
+}
+
+/// Collects minimum-mean baseline wall-time summaries across `records` for `test_kind`.
+///
+/// # Arguments
+///
+/// * `test_kind` - Lifecycle kind of the test group.
+/// * `records` - Benchmark records belonging to a single logical test.
+///
+/// # Returns
+///
+/// Returns populated [`RankingBaselines`].
+fn collect_ranking_baselines(
+    test_kind: TestKind,
+    records: &[CompilerBenchmarkRecord],
+) -> RankingBaselines {
+    let mut base = RankingBaselines {
+        compile_all: records
+            .iter()
+            .filter(|r| is_comparable_compile_baseline(test_kind, r))
+            .filter_map(|r| r.compile_stats.as_ref().map(|s| s.wall_time_s))
+            .min_by(|a, b| a.mean.total_cmp(&b.mean)),
+        exec_all: records
+            .iter()
+            .filter_map(|r| r.execution_stats.as_ref().map(|s| s.wall_time_s))
+            .min_by(|a, b| a.mean.total_cmp(&b.mean)),
+        ..RankingBaselines::default()
+    };
+
+    for rec in records {
+        let comparable_compile = is_comparable_compile_baseline(test_kind, rec);
         if let Some(cs) = &rec.compile_stats {
-            fastest_compile_by_lang
-                .entry(rec.language.clone())
-                .and_modify(|cur| {
-                    if cs.wall_time_s.mean < cur.mean {
-                        *cur = cs.wall_time_s;
-                    }
-                })
-                .or_insert(cs.wall_time_s);
+            if comparable_compile {
+                record_min_summary(
+                    &mut base.compile_by_lang,
+                    rec.language.clone(),
+                    cs.wall_time_s,
+                );
+                if let Some(tax) = rec.taxonomy {
+                    record_min_summary(
+                        &mut base.compile_by_fe,
+                        (rec.language.clone(), tax.frontend),
+                        cs.wall_time_s,
+                    );
+                }
+            }
+            if let Some(tax) = rec.taxonomy {
+                record_min_summary(
+                    &mut base.compile_by_opt,
+                    (rec.language.clone(), tax.optimizer_family),
+                    cs.wall_time_s,
+                );
+            }
         }
         if let Some(es) = &rec.execution_stats {
-            fastest_exec_by_lang
-                .entry(rec.language.clone())
-                .and_modify(|cur| {
-                    if es.wall_time_s.mean < cur.mean {
-                        *cur = es.wall_time_s;
-                    }
-                })
-                .or_insert(es.wall_time_s);
+            record_min_summary(&mut base.exec_by_lang, rec.language.clone(), es.wall_time_s);
+            if let Some(tax) = rec.taxonomy {
+                record_min_summary(
+                    &mut base.exec_by_fe,
+                    (rec.language.clone(), tax.frontend),
+                    es.wall_time_s,
+                );
+                record_min_summary(
+                    &mut base.exec_by_opt,
+                    (rec.language.clone(), tax.optimizer_family),
+                    es.wall_time_s,
+                );
+            }
         }
     }
+    base
+}
+
+/// Computes within-language, overall, same-frontend, and same-optimizer speedup ratios across `records`.
+///
+/// # Arguments
+///
+/// * `test_kind` - Lifecycle kind of the test group.
+/// * `records` - Mutable slice of benchmark records belonging to a single logical test.
+fn populate_relative_rankings(test_kind: TestKind, records: &mut [CompilerBenchmarkRecord]) {
+    let base = collect_ranking_baselines(test_kind, records);
 
     for rec in records.iter_mut() {
+        let comparable_compile = is_comparable_compile_baseline(test_kind, rec);
         if let Some(cs) = &rec.compile_stats {
-            rec.relative_compile_overall =
-                fastest_compile_all.map(|base| RelativeComparison::compute(&cs.wall_time_s, &base));
-            rec.relative_compile_within_language = fastest_compile_by_lang
-                .get(&rec.language)
-                .map(|base| RelativeComparison::compute(&cs.wall_time_s, base));
+            if comparable_compile {
+                rec.relative_compile_overall = base
+                    .compile_all
+                    .map(|b| RelativeComparison::compute(&cs.wall_time_s, &b));
+                rec.relative_compile_within_language = base
+                    .compile_by_lang
+                    .get(&rec.language)
+                    .map(|b| RelativeComparison::compute(&cs.wall_time_s, b));
+                if let Some(tax) = rec.taxonomy {
+                    rec.relative_compile_within_frontend = base
+                        .compile_by_fe
+                        .get(&(rec.language.clone(), tax.frontend))
+                        .map(|b| RelativeComparison::compute(&cs.wall_time_s, b));
+                }
+            }
+            if let Some(tax) = rec.taxonomy {
+                rec.relative_compile_within_optimizer = base
+                    .compile_by_opt
+                    .get(&(rec.language.clone(), tax.optimizer_family))
+                    .map(|b| RelativeComparison::compute(&cs.wall_time_s, b));
+            }
         }
         if let Some(es) = &rec.execution_stats {
-            rec.relative_exec_overall =
-                fastest_exec_all.map(|base| RelativeComparison::compute(&es.wall_time_s, &base));
-            rec.relative_exec_within_language = fastest_exec_by_lang
+            rec.relative_exec_overall = base
+                .exec_all
+                .map(|b| RelativeComparison::compute(&es.wall_time_s, &b));
+            rec.relative_exec_within_language = base
+                .exec_by_lang
                 .get(&rec.language)
-                .map(|base| RelativeComparison::compute(&es.wall_time_s, base));
+                .map(|b| RelativeComparison::compute(&es.wall_time_s, b));
+            if let Some(tax) = rec.taxonomy {
+                rec.relative_exec_within_frontend = base
+                    .exec_by_fe
+                    .get(&(rec.language.clone(), tax.frontend))
+                    .map(|b| RelativeComparison::compute(&es.wall_time_s, b));
+                rec.relative_exec_within_optimizer = base
+                    .exec_by_opt
+                    .get(&(rec.language.clone(), tax.optimizer_family))
+                    .map(|b| RelativeComparison::compute(&es.wall_time_s, b));
+            }
         }
     }
 }

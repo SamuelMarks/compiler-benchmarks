@@ -3,7 +3,7 @@
 //! Models ahead-of-time native compilers, two-stage bytecode + virtual-machine compilers,
 //! and direct interpreters/JITs across named cross-language benchmark suites.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -13,8 +13,9 @@ use crate::platform::{PlatformInfo, normalize_line_endings};
 use crate::process::{CommandOutput, CommandSpec};
 use crate::toolchain::{CompilerSourceOrigin, MaintainedSourceSpec};
 use crate::types::{
-    BinaryName, CommandArg, CompilerDisplayName, CompilerId, DetectedVersion, EnvVarName,
-    EnvVarValue, ExitStatusCode, LanguageId, OptimizationProfile, SuiteName, TestName,
+    BackendFamily, BinaryName, CommandArg, CompilerDisplayName, CompilerFrontend, CompilerId,
+    DetectedVersion, DurationSeconds, EnvVarName, EnvVarValue, ExitStatusCode, LanguageId,
+    OptimizationProfile, OptimizerFamily, SuiteName, TestKind, TestName,
 };
 
 /// Context values bound during safe command-template argument expansion.
@@ -24,6 +25,8 @@ pub struct TemplateContext<'a> {
     pub input_path: &'a Path,
     /// Optional path to the compiled output artifact (`{output}`).
     pub output_path: Option<&'a Path>,
+    /// Optional path to a generated intermediate source file (`{intermediate}`, e.g. `.int.c`).
+    pub intermediate_path: Option<&'a Path>,
     /// Optimization flags active for the selected profile (`{profile_flags}`).
     pub profile_flags: &'a [CommandArg],
     /// Runtime benchmark arguments (`{program_args}`).
@@ -120,6 +123,15 @@ fn interpolate_single_token(template: &str, ctx: &TemplateContext<'_>) -> Result
                             placeholder: "output".to_string(),
                         })?;
                     out.push_str(&portable_path_token(out_path));
+                }
+                "intermediate" => {
+                    let mid_path =
+                        ctx.intermediate_path
+                            .ok_or_else(|| Error::TemplateInterpolation {
+                                template: template.to_string(),
+                                placeholder: "intermediate".to_string(),
+                            })?;
+                    out.push_str(&portable_path_token(mid_path));
                 }
                 "opt_level" => out.push_str(ctx.opt_level.as_str()),
                 _ => {
@@ -226,6 +238,152 @@ impl ProfileConfig {
     }
 }
 
+/// Explicit `(Frontend, BackendFamily, OptimizerFamily)` classification of a compiler pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineTaxonomy {
+    /// Frontend parser and semantic analyzer (`edg`, `clang`, `gcc`, `custom`).
+    pub frontend: CompilerFrontend,
+    /// Specific code-generation pipeline architecture (`llvm`, `gcc`, `transpiled-c-llvm`, etc.).
+    pub backend_family: BackendFamily,
+    /// Shared downstream optimizer family (`llvm`, `gcc`, `frontend-only`, `custom`).
+    pub optimizer_family: OptimizerFamily,
+}
+
+impl PipelineTaxonomy {
+    /// Constructs a [`PipelineTaxonomy`] inferring `optimizer_family` from `backend_family`.
+    ///
+    /// # Arguments
+    ///
+    /// * `frontend` - Parser and semantic-analysis frontend family.
+    /// * `backend_family` - Code-generation backend architecture.
+    ///
+    /// # Returns
+    ///
+    /// Returns the configured [`PipelineTaxonomy`].
+    #[must_use]
+    pub const fn new(frontend: CompilerFrontend, backend_family: BackendFamily) -> Self {
+        Self {
+            frontend,
+            backend_family,
+            optimizer_family: backend_family.default_optimizer_family(),
+        }
+    }
+
+    /// Overrides the [`OptimizerFamily`] on `self`.
+    ///
+    /// # Arguments
+    ///
+    /// * `optimizer_family` - Explicit downstream optimizer classification.
+    ///
+    /// # Returns
+    ///
+    /// Returns the updated [`PipelineTaxonomy`].
+    #[must_use]
+    pub const fn with_optimizer_family(mut self, optimizer_family: OptimizerFamily) -> Self {
+        self.optimizer_family = optimizer_family;
+        self
+    }
+}
+
+/// Internal front-end vs. back-end timing split reported by `cpfe --timing` / `cpfe-cp --timing`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EdgPhaseBreakdown {
+    /// Front-end CPU time in seconds (`"Front end time ... (CPU)"`).
+    pub fe_cpu_s: DurationSeconds,
+    /// Front-end elapsed wall time in seconds (`"Front end time ... (elapsed)"`).
+    pub fe_wall_s: DurationSeconds,
+    /// Back-end CPU time in seconds (`"Back end time ... (CPU)"`, absent under `--fe_only`).
+    pub be_cpu_s: Option<DurationSeconds>,
+    /// Back-end elapsed wall time in seconds (`"Back end time ... (elapsed)"`, absent under `--fe_only`).
+    pub be_wall_s: Option<DurationSeconds>,
+    /// Total compilation CPU time in seconds (`"Total compilation time ... (CPU)"`).
+    pub total_cpu_s: Option<DurationSeconds>,
+    /// Total compilation elapsed wall time in seconds (`"Total compilation time ... (elapsed)"`).
+    pub total_wall_s: Option<DurationSeconds>,
+}
+
+/// Parses one `host_envir.c` `display_time_used` line (`"<label> <cpu> (CPU) <elapsed> (elapsed)"`).
+///
+/// # Arguments
+///
+/// * `line` - Single stderr line from `cpfe --timing`.
+///
+/// # Returns
+///
+/// Returns `Some((label, cpu_s, elapsed_s))` when `line` matches EDG's timer format, else `None`.
+fn parse_edg_timing_line(line: &str) -> Option<(&str, DurationSeconds, DurationSeconds)> {
+    let (left, right) = line.split_once("(CPU)")?;
+    let (raw_label, raw_cpu) = left.trim_end().rsplit_once(char::is_whitespace)?;
+    let label = raw_label.trim();
+    if label.is_empty() {
+        return None;
+    }
+    let cpu_val = raw_cpu.trim().parse::<f64>().ok()?;
+    let cpu_s = DurationSeconds::try_new(cpu_val).ok()?;
+    let raw_elapsed = right.trim().strip_suffix("(elapsed)")?;
+    let elapsed_val = raw_elapsed.trim().parse::<f64>().ok()?;
+    let elapsed_s = DurationSeconds::try_new(elapsed_val).ok()?;
+    Some((label, cpu_s, elapsed_s))
+}
+
+/// Extracts [`EdgPhaseBreakdown`] from `cpfe --timing` or `cpfe-cp --timing` standard error text.
+///
+/// # Arguments
+///
+/// * `stderr` - Captured compiler `stderr` output.
+///
+/// # Returns
+///
+/// Returns `Some(EdgPhaseBreakdown)` when at least `"Front end time"` is present, or `None` otherwise.
+#[must_use]
+pub fn parse_edg_timing_stderr(stderr: &str) -> Option<EdgPhaseBreakdown> {
+    let mut fe: Option<(DurationSeconds, DurationSeconds)> = None;
+    let mut be: Option<(DurationSeconds, DurationSeconds)> = None;
+    let mut total: Option<(DurationSeconds, DurationSeconds)> = None;
+
+    for line in stderr.lines() {
+        if let Some((label, cpu_s, wall_s)) = parse_edg_timing_line(line) {
+            match label {
+                "Front end time" => fe = Some((cpu_s, wall_s)),
+                "Back end time" => be = Some((cpu_s, wall_s)),
+                "Total compilation time" => total = Some((cpu_s, wall_s)),
+                _ => {}
+            }
+        }
+    }
+
+    let (fe_cpu_s, fe_wall_s) = fe?;
+    Some(EdgPhaseBreakdown {
+        fe_cpu_s,
+        fe_wall_s,
+        be_cpu_s: be.map(|p| p.0),
+        be_wall_s: be.map(|p| p.1),
+        total_cpu_s: total.map(|p| p.0),
+        total_wall_s: total.map(|p| p.1),
+    })
+}
+
+/// Shell-free compilation plan constructed for a `(Compiler, BenchmarkTest)` pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompilePlan {
+    /// Direct interpreter execution requiring no compilation step.
+    NoCompile,
+    /// Single compilation or syntax-check subprocess (`AheadOfTime`, `BytecodeVm`, or `FrontendOnly`).
+    SingleStage(
+        /// Prepared shell-free command specification.
+        CommandSpec,
+    ),
+    /// Sequential two-stage transpilation (`Stage 1` -> `{intermediate}` -> `Stage 2` -> `{output}`).
+    TwoStage {
+        /// Stage-1 frontend transpiler command emitting `intermediate_path`.
+        stage1: CommandSpec,
+        /// Path to the generated `.int.c` or `.int.cpp` file in the scratch workspace.
+        intermediate_path: PathBuf,
+        /// Stage-2 host C/C++ compiler command consuming `intermediate_path`.
+        stage2: CommandSpec,
+    },
+}
+
 /// Describes how a compiler builds and runs source programs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -234,7 +392,29 @@ pub enum ExecutionMode {
     AheadOfTime {
         /// Argument templates passed to the compiler binary (e.g., `["{profile_flags}", "{input}", "-o", "{output}"]`).
         compile_template: Vec<String>,
+        /// Optional argument templates producing a relocatable `.o` object file for [`TestKind::ObjectCompileOnly`].
+        #[serde(default)]
+        object_compile_template: Option<Vec<String>>,
         /// Argument templates passed to the compiled `{output}` binary (e.g., `["{program_args}"]`).
+        run_template: Vec<String>,
+    },
+    /// Two-stage source-to-source transpilation (`cpfe --c-be` / `cpfe-cp`) followed by a host C/C++ compiler.
+    TranspiledAheadOfTime {
+        /// Stage-1 argument templates emitting `{intermediate}` from `{input}`.
+        stage1_template: Vec<String>,
+        /// File extension appended to `{intermediate}` (e.g., `"int.c"` or `"int.cpp"`).
+        intermediate_extension: String,
+        /// Ordered candidate downstream host compiler binaries (e.g., `["clang"]` or `["gcc-15", "gcc"]`).
+        downstream_binaries: Vec<BinaryName>,
+        /// Optional case-insensitive substring forbidden in downstream `--version` output (e.g., `"clang"` for GNU GCC).
+        #[serde(default)]
+        downstream_version_exclude: Option<String>,
+        /// Stage-2 argument templates compiling `{intermediate}` into executable `{output}`.
+        stage2_compile_template: Vec<String>,
+        /// Optional Stage-2 argument templates compiling `{intermediate}` into relocatable object `{output}`.
+        #[serde(default)]
+        stage2_object_template: Option<Vec<String>>,
+        /// Argument templates passed to the compiled `{output}` binary.
         run_template: Vec<String>,
     },
     /// Two-stage compilation producing a bytecode/module artifact (`{output}`) executed by a VM runtime binary.
@@ -253,6 +433,64 @@ pub enum ExecutionMode {
         /// Argument templates passed to the interpreter/JIT binary (e.g., `["--vanilla", "{input}", "{program_args}"]`).
         run_template: Vec<String>,
     },
+    /// Pure frontend syntax, semantic, and IL verification (`--fe_only` / `-fsyntax-only`) with zero codegen or execution.
+    FrontendOnly {
+        /// Argument templates running frontend analysis on `{input}` without producing machine code.
+        check_template: Vec<String>,
+    },
+}
+
+impl ExecutionMode {
+    /// Checks whether `self` participates in benchmarks of the given [`TestKind`].
+    ///
+    /// # Arguments
+    ///
+    /// * `test_kind` - Target test lifecycle kind.
+    ///
+    /// # Returns
+    ///
+    /// Returns `true` when `self` supports `test_kind`.
+    #[must_use]
+    pub const fn supports_test_kind(&self, test_kind: TestKind) -> bool {
+        match (test_kind, self) {
+            (
+                TestKind::Executable,
+                Self::AheadOfTime { .. }
+                | Self::TranspiledAheadOfTime { .. }
+                | Self::BytecodeVm { .. }
+                | Self::DirectInterpret { .. },
+            )
+            | (
+                TestKind::ObjectCompileOnly,
+                Self::AheadOfTime { .. }
+                | Self::TranspiledAheadOfTime { .. }
+                | Self::FrontendOnly { .. },
+            )
+            | (TestKind::FrontendSyntaxOnly, Self::FrontendOnly { .. }) => true,
+            (TestKind::Executable, Self::FrontendOnly { .. })
+            | (
+                TestKind::ObjectCompileOnly,
+                Self::BytecodeVm { .. } | Self::DirectInterpret { .. },
+            )
+            | (
+                TestKind::FrontendSyntaxOnly,
+                Self::AheadOfTime { .. }
+                | Self::TranspiledAheadOfTime { .. }
+                | Self::BytecodeVm { .. }
+                | Self::DirectInterpret { .. },
+            ) => false,
+        }
+    }
+
+    /// Returns `true` if `self` is [`Self::FrontendOnly`].
+    ///
+    /// # Returns
+    ///
+    /// Returns `true` for syntax/semantic-only frontend pipelines.
+    #[must_use]
+    pub const fn is_frontend_only(&self) -> bool {
+        matches!(self, Self::FrontendOnly { .. })
+    }
 }
 
 /// Strategy for extracting or synthesizing a [`DetectedVersion`] when probing an executable.
@@ -283,12 +521,21 @@ pub struct CompilerSpec {
     pub version_args: Vec<CommandArg>,
     /// Optional case-insensitive substring required in version output (disambiguates `Rscript` variants).
     pub version_match: Option<String>,
+    /// Optional case-insensitive substring forbidden in version output (e.g., rejecting `"clang"` on macOS `/usr/bin/gcc`).
+    #[serde(default)]
+    pub version_exclude: Option<String>,
     /// Strategy for interpreting `--version` output vs provenance metadata.
     #[serde(default)]
     pub version_strategy: VersionProbeStrategy,
     /// Optional two-tier (`../<dir>` `WiP` + GitHub Release binary) source coordinates.
     #[serde(default)]
     pub source: Option<MaintainedSourceSpec>,
+    /// Optional `(Frontend, BackendFamily, OptimizerFamily)` pipeline taxonomy metadata.
+    #[serde(default)]
+    pub taxonomy: Option<PipelineTaxonomy>,
+    /// Optional flag appended during preflight compilation to emit internal phase timings (e.g., `"--timing"` for `cpfe`).
+    #[serde(default)]
+    pub phase_timing_flag: Option<CommandArg>,
     /// Compilation and execution lifecycle model.
     pub mode: ExecutionMode,
     /// Per-profile optimization flags and environment variables.
@@ -323,8 +570,11 @@ impl CompilerSpec {
             binaries: vec![binary],
             version_args: vec![CommandArg::version_flag()],
             version_match: None,
+            version_exclude: None,
             version_strategy: VersionProbeStrategy::CliBanner,
             source: None,
+            taxonomy: None,
+            phase_timing_flag: None,
             mode: ExecutionMode::AheadOfTime {
                 compile_template: vec![
                     "{profile_flags}".to_string(),
@@ -332,6 +582,7 @@ impl CompilerSpec {
                     "-o".to_string(),
                     "{output}".to_string(),
                 ],
+                object_compile_template: None,
                 run_template: vec!["{program_args}".to_string()],
             },
             profiles: BTreeMap::new(),
@@ -366,8 +617,11 @@ impl CompilerSpec {
             binaries: vec![compiler_binary],
             version_args: vec![CommandArg::version_flag()],
             version_match: None,
+            version_exclude: None,
             version_strategy: VersionProbeStrategy::CliBanner,
             source: None,
+            taxonomy: None,
+            phase_timing_flag: None,
             mode: ExecutionMode::BytecodeVm {
                 compile_template: vec![
                     "{profile_flags}".to_string(),
@@ -409,8 +663,11 @@ impl CompilerSpec {
             binaries: vec![binary],
             version_args: vec![CommandArg::version_flag()],
             version_match: None,
+            version_exclude: None,
             version_strategy: VersionProbeStrategy::CliBanner,
             source: None,
+            taxonomy: None,
+            phase_timing_flag: None,
             mode: ExecutionMode::DirectInterpret {
                 run_template: vec![
                     "{profile_flags}".to_string(),
@@ -449,6 +706,51 @@ impl CompilerSpec {
     #[must_use]
     pub const fn with_version_strategy(mut self, strategy: VersionProbeStrategy) -> Self {
         self.version_strategy = strategy;
+        self
+    }
+
+    /// Sets an excluded case-insensitive substring rejected during `--version` probing.
+    ///
+    /// # Arguments
+    ///
+    /// * `excluded` - Substring that must not appear in `--version` output.
+    ///
+    /// # Returns
+    ///
+    /// Returns the updated [`CompilerSpec`].
+    #[must_use]
+    pub fn with_version_exclude(mut self, excluded: impl Into<String>) -> Self {
+        self.version_exclude = Some(excluded.into());
+        self
+    }
+
+    /// Attaches `(Frontend, BackendFamily, OptimizerFamily)` [`PipelineTaxonomy`] metadata to `self`.
+    ///
+    /// # Arguments
+    ///
+    /// * `taxonomy` - Pipeline classification metadata.
+    ///
+    /// # Returns
+    ///
+    /// Returns the updated [`CompilerSpec`].
+    #[must_use]
+    pub const fn with_taxonomy(mut self, taxonomy: PipelineTaxonomy) -> Self {
+        self.taxonomy = Some(taxonomy);
+        self
+    }
+
+    /// Configures an extra flag passed during preflight compilation to emit internal phase timings.
+    ///
+    /// # Arguments
+    ///
+    /// * `flag` - Phase-timing CLI flag (e.g., `--timing` for `cpfe`).
+    ///
+    /// # Returns
+    ///
+    /// Returns the updated [`CompilerSpec`].
+    #[must_use]
+    pub fn with_phase_timing_flag(mut self, flag: CommandArg) -> Self {
+        self.phase_timing_flag = Some(flag);
         self
     }
 
@@ -492,6 +794,8 @@ pub struct DiscoveredCompiler {
     pub executable: PathBuf,
     /// Resolved path to the VM runtime binary (populated for [`ExecutionMode::BytecodeVm`]).
     pub runtime_executable: Option<PathBuf>,
+    /// Resolved path to the Stage-2 downstream C/C++ compiler (populated for [`ExecutionMode::TranspiledAheadOfTime`]).
+    pub downstream_executable: Option<PathBuf>,
     /// Single-line version banner reported by the compiler or provenance metadata.
     pub version: DetectedVersion,
     /// Tier from which this compiler was resolved (`SystemPath`, `SiblingWip`, or `GithubRelease`).
@@ -526,13 +830,30 @@ impl DiscoveredCompiler {
             spec,
             executable,
             runtime_executable,
+            downstream_executable: None,
             version,
             origin: CompilerSourceOrigin::SystemPath,
             extra_compile_args: Vec::new(),
             extra_env: BTreeMap::new(),
         }
     }
-    /// Computes the output artifact filename inside a workspace directory, or `None` for direct interpreters.
+
+    /// Attaches a resolved Stage-2 downstream compiler executable path for [`ExecutionMode::TranspiledAheadOfTime`].
+    ///
+    /// # Arguments
+    ///
+    /// * `downstream` - Resolved downstream C/C++ compiler path.
+    ///
+    /// # Returns
+    ///
+    /// Returns the updated [`DiscoveredCompiler`].
+    #[must_use]
+    pub fn with_downstream_executable(mut self, downstream: PathBuf) -> Self {
+        self.downstream_executable = Some(downstream);
+        self
+    }
+
+    /// Computes the output artifact filename inside a workspace directory for [`TestKind::Executable`].
     ///
     /// # Arguments
     ///
@@ -541,26 +862,69 @@ impl DiscoveredCompiler {
     ///
     /// # Returns
     ///
-    /// Returns `Some(filename)` for AOT/`BytecodeVm` modes or `None` for `DirectInterpret`.
+    /// Returns `Some(filename)` for AOT/`TranspiledAheadOfTime`/`BytecodeVm` modes or `None` for `DirectInterpret`/`FrontendOnly`.
     #[must_use]
     pub fn artifact_filename(
         &self,
         test_name: &TestName,
         platform: &PlatformInfo,
     ) -> Option<String> {
-        match &self.spec.mode {
-            ExecutionMode::AheadOfTime { .. } => Some(platform.executable_filename(test_name)),
-            ExecutionMode::BytecodeVm {
-                artifact_extension, ..
-            } => Some(artifact_extension.as_ref().map_or_else(
+        self.artifact_filename_for_kind(test_name, TestKind::Executable, platform)
+    }
+
+    /// Computes the output artifact filename inside a workspace directory for `test_kind`.
+    ///
+    /// # Arguments
+    ///
+    /// * `test_name` - Canonical test name used as the artifact stem.
+    /// * `test_kind` - Target test lifecycle kind (`Executable`, `ObjectCompileOnly`, `FrontendSyntaxOnly`).
+    /// * `platform` - Host platform governing `.exe` suffixes for native executables.
+    ///
+    /// # Returns
+    ///
+    /// Returns `Some(filename)` when compilation emits a binary/object/bytecode file, or `None` otherwise.
+    #[must_use]
+    pub fn artifact_filename_for_kind(
+        &self,
+        test_name: &TestName,
+        test_kind: TestKind,
+        platform: &PlatformInfo,
+    ) -> Option<String> {
+        match (test_kind, &self.spec.mode) {
+            (
+                TestKind::Executable,
+                ExecutionMode::AheadOfTime { .. } | ExecutionMode::TranspiledAheadOfTime { .. },
+            ) => Some(platform.executable_filename(test_name)),
+            (
+                TestKind::ObjectCompileOnly,
+                ExecutionMode::AheadOfTime { .. } | ExecutionMode::TranspiledAheadOfTime { .. },
+            ) => Some(format!("{}.o", test_name.as_str())),
+            (
+                TestKind::Executable,
+                ExecutionMode::BytecodeVm {
+                    artifact_extension, ..
+                },
+            ) => Some(artifact_extension.as_ref().map_or_else(
                 || format!("{}.bc", test_name.as_str()),
                 |ext| format!("{}.{ext}", test_name.as_str()),
             )),
-            ExecutionMode::DirectInterpret { .. } => None,
+            (
+                TestKind::FrontendSyntaxOnly,
+                ExecutionMode::AheadOfTime { .. }
+                | ExecutionMode::TranspiledAheadOfTime { .. }
+                | ExecutionMode::BytecodeVm { .. }
+                | ExecutionMode::DirectInterpret { .. }
+                | ExecutionMode::FrontendOnly { .. },
+            )
+            | (
+                TestKind::Executable | TestKind::ObjectCompileOnly,
+                ExecutionMode::DirectInterpret { .. } | ExecutionMode::FrontendOnly { .. },
+            )
+            | (TestKind::ObjectCompileOnly, ExecutionMode::BytecodeVm { .. }) => None,
         }
     }
 
-    /// Builds the compilation [`CommandSpec`] when the compiler uses a separate compile step.
+    /// Builds the compilation [`CommandSpec`] when the compiler uses a single-stage compile step.
     ///
     /// # Arguments
     ///
@@ -572,11 +936,11 @@ impl DiscoveredCompiler {
     ///
     /// # Returns
     ///
-    /// Returns `Ok(Some(CommandSpec))` for AOT/`BytecodeVm` compilers, or `Ok(None)` for `DirectInterpret`.
+    /// Returns `Ok(Some(CommandSpec))` for single-stage compile modes, or `Ok(None)` for `DirectInterpret`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::TemplateInterpolation`] if template expansion fails.
+    /// Returns [`Error::TemplateInterpolation`] or [`Error::ConfigValidation`] if template expansion fails.
     pub fn build_compile_command(
         &self,
         profile: OptimizationProfile,
@@ -585,38 +949,251 @@ impl DiscoveredCompiler {
         output_artifact: &Path,
         working_dir: &Path,
     ) -> Result<Option<CommandSpec>> {
-        let templates = match &self.spec.mode {
-            ExecutionMode::AheadOfTime {
-                compile_template, ..
-            }
-            | ExecutionMode::BytecodeVm {
-                compile_template, ..
-            } => compile_template,
-            ExecutionMode::DirectInterpret { .. } => return Ok(None),
-        };
+        let dummy_name = TestName::from_static("artifact");
+        match self.build_compile_plan(
+            profile,
+            TestKind::Executable,
+            &dummy_name,
+            extra_flags,
+            input_source,
+            output_artifact,
+            working_dir,
+        )? {
+            CompilePlan::NoCompile => Ok(None),
+            CompilePlan::SingleStage(cmd) => Ok(Some(cmd)),
+            CompilePlan::TwoStage { stage1, .. } => Ok(Some(stage1)),
+        }
+    }
 
+    /// Builds the full [`CompilePlan`] (none, single-stage, or two-stage transpiler) for `test_kind`.
+    ///
+    /// # Arguments
+    ///
+    /// * `profile` - Active optimization profile.
+    /// * `test_kind` - Target test lifecycle kind (`Executable`, `ObjectCompileOnly`, `FrontendSyntaxOnly`).
+    /// * `test_name` - Canonical test name used to derive intermediate `.int.*` filenames.
+    /// * `extra_flags` - Additional user-supplied compiler flags appended after profile flags.
+    /// * `input_source` - Source file path (`{input}`).
+    /// * `output_artifact` - Target artifact path (`{output}`).
+    /// * `working_dir` - Isolated temporary workspace directory.
+    ///
+    /// # Returns
+    ///
+    /// Returns the resolved [`CompilePlan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TemplateInterpolation`] or [`Error::ConfigValidation`] on missing downstream binaries or invalid placeholders.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_compile_plan(
+        &self,
+        profile: OptimizationProfile,
+        test_kind: TestKind,
+        test_name: &TestName,
+        extra_flags: &[CommandArg],
+        input_source: &Path,
+        output_artifact: &Path,
+        working_dir: &Path,
+    ) -> Result<CompilePlan> {
         let prof = self.spec.profile_config(profile);
-        let mut combined_flags = prof.flags;
-        combined_flags.extend(self.extra_compile_args.iter().cloned());
-        combined_flags.extend(extra_flags.iter().cloned());
+        let mut primary_flags = prof.flags.clone();
+        primary_flags.extend(self.extra_compile_args.iter().cloned());
+        primary_flags.extend(extra_flags.iter().cloned());
 
         let mut combined_env = self.extra_env.clone();
-        combined_env.extend(prof.env);
+        combined_env.extend(prof.env.clone());
 
-        let ctx = TemplateContext {
+        let default_obj_tpl = [
+            "{profile_flags}".to_string(),
+            "-c".to_string(),
+            "{input}".to_string(),
+            "-o".to_string(),
+            "{output}".to_string(),
+        ];
+
+        match &self.spec.mode {
+            ExecutionMode::DirectInterpret { .. } => Ok(CompilePlan::NoCompile),
+            ExecutionMode::FrontendOnly { check_template } => {
+                let ctx = TemplateContext {
+                    input_path: input_source,
+                    output_path: None,
+                    intermediate_path: None,
+                    profile_flags: &primary_flags,
+                    program_args: &[],
+                    opt_level: &prof.opt_level_token,
+                };
+                let args = expand_template_args(check_template, &ctx)?;
+                Ok(CompilePlan::SingleStage(
+                    CommandSpec::new(self.executable.clone())
+                        .with_args(args)
+                        .with_env(combined_env)
+                        .with_cwd(working_dir.to_path_buf()),
+                ))
+            }
+            ExecutionMode::AheadOfTime {
+                compile_template,
+                object_compile_template,
+                ..
+            } => {
+                let active_tpl: &[String] = match test_kind {
+                    TestKind::ObjectCompileOnly => object_compile_template
+                        .as_deref()
+                        .unwrap_or(&default_obj_tpl),
+                    TestKind::Executable | TestKind::FrontendSyntaxOnly => compile_template,
+                };
+                let ctx = TemplateContext {
+                    input_path: input_source,
+                    output_path: Some(output_artifact),
+                    intermediate_path: None,
+                    profile_flags: &primary_flags,
+                    program_args: &[],
+                    opt_level: &prof.opt_level_token,
+                };
+                let args = expand_template_args(active_tpl, &ctx)?;
+                Ok(CompilePlan::SingleStage(
+                    CommandSpec::new(self.executable.clone())
+                        .with_args(args)
+                        .with_env(combined_env)
+                        .with_cwd(working_dir.to_path_buf()),
+                ))
+            }
+            ExecutionMode::BytecodeVm {
+                compile_template, ..
+            } => {
+                let ctx = TemplateContext {
+                    input_path: input_source,
+                    output_path: Some(output_artifact),
+                    intermediate_path: None,
+                    profile_flags: &primary_flags,
+                    program_args: &[],
+                    opt_level: &prof.opt_level_token,
+                };
+                let args = expand_template_args(compile_template, &ctx)?;
+                Ok(CompilePlan::SingleStage(
+                    CommandSpec::new(self.executable.clone())
+                        .with_args(args)
+                        .with_env(combined_env)
+                        .with_cwd(working_dir.to_path_buf()),
+                ))
+            }
+            ExecutionMode::TranspiledAheadOfTime {
+                stage1_template,
+                intermediate_extension,
+                stage2_compile_template,
+                stage2_object_template,
+                ..
+            } => self.build_transpiled_compile_plan(
+                &prof,
+                &primary_flags,
+                extra_flags,
+                combined_env,
+                test_kind,
+                test_name,
+                (input_source, output_artifact, working_dir),
+                (
+                    stage1_template,
+                    intermediate_extension,
+                    stage2_compile_template,
+                    stage2_object_template.as_deref(),
+                ),
+            ),
+        }
+    }
+
+    /// Builds a [`CompilePlan::TwoStage`] command pair for [`ExecutionMode::TranspiledAheadOfTime`].
+    ///
+    /// # Arguments
+    ///
+    /// * `prof` - Resolved optimization profile configuration.
+    /// * `primary_flags` - Stage-1 flags combining profile, companion, and CLI flags.
+    /// * `extra_flags` - Extra user compile flags forwarded to Stage 2.
+    /// * `combined_env` - Combined companion and profile environment variables.
+    /// * `test_kind` - Lifecycle kind (`Executable` vs `ObjectCompileOnly`).
+    /// * `test_name` - Benchmark test name used for `<test>.<intermediate_extension>`.
+    /// * `paths` - `(input_source, output_artifact, working_dir)` path tuple.
+    /// * `templates` - `(stage1_template, intermediate_extension, stage2_compile_template, stage2_object_template)`.
+    ///
+    /// # Returns
+    ///
+    /// Returns [`CompilePlan::TwoStage`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ConfigValidation`] if `downstream_executable` is unset or [`Error::TemplateInterpolation`] on bad placeholders.
+    #[allow(clippy::too_many_arguments)]
+    fn build_transpiled_compile_plan(
+        &self,
+        prof: &ProfileConfig,
+        primary_flags: &[CommandArg],
+        extra_flags: &[CommandArg],
+        combined_env: BTreeMap<EnvVarName, EnvVarValue>,
+        test_kind: TestKind,
+        test_name: &TestName,
+        paths: (&Path, &Path, &Path),
+        templates: (&[String], &str, &[String], Option<&[String]>),
+    ) -> Result<CompilePlan> {
+        let (input_source, output_artifact, working_dir) = paths;
+        let (stage1_template, intermediate_extension, stage2_compile_template, stage2_object_tpl) =
+            templates;
+        let downstream = self.downstream_executable.as_ref().ok_or_else(|| {
+            Error::ConfigValidation {
+                message: format!(
+                    "TranspiledAheadOfTime compiler '{}' missing resolved downstream executable",
+                    self.spec.id
+                ),
+            }
+        })?;
+        let intermediate_path =
+            working_dir.join(format!("{}.{intermediate_extension}", test_name.as_str()));
+
+        let mut stage2_flags = prof.flags.clone();
+        stage2_flags.extend(extra_flags.iter().cloned());
+
+        let stage1_ctx = TemplateContext {
             input_path: input_source,
             output_path: Some(output_artifact),
-            profile_flags: &combined_flags,
+            intermediate_path: Some(&intermediate_path),
+            profile_flags: primary_flags,
             program_args: &[],
             opt_level: &prof.opt_level_token,
         };
-        let args = expand_template_args(templates, &ctx)?;
-        Ok(Some(
-            CommandSpec::new(self.executable.clone())
-                .with_args(args)
-                .with_env(combined_env)
-                .with_cwd(working_dir.to_path_buf()),
-        ))
+        let mut stage1_args = self.extra_compile_args.clone();
+        stage1_args.extend(expand_template_args(stage1_template, &stage1_ctx)?);
+        let stage1_cmd = CommandSpec::new(self.executable.clone())
+            .with_args(stage1_args)
+            .with_env(combined_env.clone())
+            .with_cwd(working_dir.to_path_buf());
+
+        let default_stage2_obj = [
+            "{profile_flags}".to_string(),
+            "-c".to_string(),
+            "{intermediate}".to_string(),
+            "-o".to_string(),
+            "{output}".to_string(),
+        ];
+        let active_stage2: &[String] = match test_kind {
+            TestKind::ObjectCompileOnly => stage2_object_tpl.unwrap_or(&default_stage2_obj),
+            TestKind::Executable | TestKind::FrontendSyntaxOnly => stage2_compile_template,
+        };
+        let stage2_ctx = TemplateContext {
+            input_path: input_source,
+            output_path: Some(output_artifact),
+            intermediate_path: Some(&intermediate_path),
+            profile_flags: &stage2_flags,
+            program_args: &[],
+            opt_level: &prof.opt_level_token,
+        };
+        let stage2_args = expand_template_args(active_stage2, &stage2_ctx)?;
+        let stage2_cmd = CommandSpec::new(downstream.clone())
+            .with_args(stage2_args)
+            .with_env(combined_env)
+            .with_cwd(working_dir.to_path_buf());
+
+        Ok(CompilePlan::TwoStage {
+            stage1: stage1_cmd,
+            intermediate_path,
+            stage2: stage2_cmd,
+        })
     }
 
     /// Builds the execution [`CommandSpec`] for running the compiled artifact, VM, or interpreter.
@@ -650,13 +1227,15 @@ impl DiscoveredCompiler {
         let ctx = TemplateContext {
             input_path: input_source,
             output_path: compiled_artifact,
+            intermediate_path: None,
             profile_flags: &prof.flags,
             program_args,
             opt_level: &prof.opt_level_token,
         };
 
         let (program, templates) = match &self.spec.mode {
-            ExecutionMode::AheadOfTime { run_template, .. } => {
+            ExecutionMode::AheadOfTime { run_template, .. }
+            | ExecutionMode::TranspiledAheadOfTime { run_template, .. } => {
                 let bin = compiled_artifact.ok_or_else(|| Error::ConfigValidation {
                     message: format!(
                         "AOT compiler '{}' requires a compiled artifact path to execute",
@@ -682,11 +1261,19 @@ impl DiscoveredCompiler {
             ExecutionMode::DirectInterpret { run_template } => {
                 (self.executable.clone(), run_template)
             }
+            ExecutionMode::FrontendOnly { .. } => {
+                return Err(Error::ConfigValidation {
+                    message: format!(
+                        "FrontendOnly compiler '{}' cannot produce a runtime execution command",
+                        self.spec.id
+                    ),
+                });
+            }
         };
 
         let args = expand_template_args(templates, &ctx)?;
         let mut combined_env = self.extra_env.clone();
-        combined_env.extend(prof.env);
+        combined_env.extend(prof.env.clone());
         Ok(CommandSpec::new(program)
             .with_args(args)
             .with_env(combined_env)
@@ -829,6 +1416,8 @@ impl OutputExpectation {
 pub struct BenchmarkTest {
     /// Canonical benchmark test name shared across languages (e.g., `"fibonacci"`).
     pub name: TestName,
+    /// Lifecycle target kind (`Executable`, `ObjectCompileOnly`, or `FrontendSyntaxOnly`).
+    pub kind: TestKind,
     /// Per-language source program paths implementing this benchmark.
     pub sources: BTreeMap<LanguageId, PathBuf>,
     /// Runtime command-line arguments passed to every implementation of this test.
@@ -839,6 +1428,8 @@ pub struct BenchmarkTest {
     pub expectation: OutputExpectation,
     /// Optional per-language output expectation overrides.
     pub language_expectations: BTreeMap<LanguageId, OutputExpectation>,
+    /// Optional compiler IDs excluded from running this specific test (e.g., C transpilers on C++20 coroutines).
+    pub skip_compilers: BTreeSet<CompilerId>,
 }
 
 impl BenchmarkTest {
@@ -855,6 +1446,7 @@ impl BenchmarkTest {
     pub const fn new(name: TestName) -> Self {
         Self {
             name,
+            kind: TestKind::Executable,
             sources: BTreeMap::new(),
             program_args: Vec::new(),
             stdin_file: None,
@@ -863,7 +1455,38 @@ impl BenchmarkTest {
                 stdout: StdoutMatcher::Any,
             },
             language_expectations: BTreeMap::new(),
+            skip_compilers: BTreeSet::new(),
         }
+    }
+
+    /// Sets the [`TestKind`] (`Executable`, `ObjectCompileOnly`, or `FrontendSyntaxOnly`) on `self`.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - Desired test lifecycle kind.
+    ///
+    /// # Returns
+    ///
+    /// Returns the updated [`BenchmarkTest`].
+    #[must_use]
+    pub const fn with_kind(mut self, kind: TestKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    /// Excludes `compiler_id` from running this benchmark test.
+    ///
+    /// # Arguments
+    ///
+    /// * `compiler_id` - Compiler identifier to skip on this test.
+    ///
+    /// # Returns
+    ///
+    /// Returns the updated [`BenchmarkTest`].
+    #[must_use]
+    pub fn with_skipped_compiler(mut self, compiler_id: CompilerId) -> Self {
+        self.skip_compilers.insert(compiler_id);
+        self
     }
 
     /// Registers a source program path for `language`.

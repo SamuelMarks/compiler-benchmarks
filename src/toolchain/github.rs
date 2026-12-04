@@ -11,11 +11,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::io::FileSystem;
-use crate::platform::{PlatformInfo, select_release_archive_asset_by};
-use crate::toolchain::http::{ArchiveExtractor, ReleaseHttpClient};
+use crate::platform::{PlatformInfo, select_flavored_release_archive_asset_by};
+use crate::process::SystemProbe;
+use crate::toolchain::http::{ArchiveExtractor, EnvLookup, ReleaseHttpClient};
 use crate::toolchain::sha256::{parse_sha256_manifest, verify_file_sha256};
 use crate::toolchain::{
-    CompilerSourceOrigin, MaintainedSourceSpec, ResolvedToolchain, resolve_companion_artifacts,
+    CompanionCheckContext, CompilerSourceOrigin, MaintainedSourceSpec, ResolvedToolchain,
+    resolve_companion_artifacts,
 };
 use crate::types::{
     ArchiveFormat, BinaryName, CacheRefreshPolicy, ChecksumPolicy, CompilerId, DetectedVersion,
@@ -127,12 +129,32 @@ pub struct GithubReleaseRequest<'a> {
     pub checksum_policy: ChecksumPolicy,
     /// Filesystem implementation.
     pub fs: &'a dyn FileSystem,
+    /// Executable/capability probe implementation.
+    pub probe: &'a dyn SystemProbe,
+    /// Environment lookup implementation.
+    pub env: &'a dyn EnvLookup,
     /// HTTPS client implementation.
     pub http: &'a dyn ReleaseHttpClient,
     /// Safe archive extractor implementation.
     pub extractor: &'a dyn ArchiveExtractor,
     /// Target OS and CPU architecture descriptor.
     pub platform: &'a PlatformInfo,
+}
+
+impl<'a> GithubReleaseRequest<'a> {
+    /// Builds the [`CompanionCheckContext`] from `self`.
+    ///
+    /// # Returns
+    ///
+    /// Returns a borrowed [`CompanionCheckContext`].
+    const fn companion_context(&self) -> CompanionCheckContext<'a> {
+        CompanionCheckContext {
+            fs: self.fs,
+            probe: self.probe,
+            env: self.env,
+            platform: self.platform,
+        }
+    }
 }
 
 /// Resolves the latest tagged GitHub Release binary toolchain (using cache or downloading).
@@ -167,7 +189,12 @@ pub fn resolve_github_latest_release(req: &GithubReleaseRequest<'_>) -> Result<R
         .cache_root
         .join("toolchains")
         .join(req.source.github_repo.cache_dir_key());
-    let latest_ptr_path = repo_cache_dir.join(format!("latest-{target_triple}.json"));
+    let latest_ptr_filename = if req.source.asset_prefixes.is_empty() {
+        format!("latest-{target_triple}.json")
+    } else {
+        format!("latest-{}-{target_triple}.json", req.compiler_id)
+    };
+    let latest_ptr_path = repo_cache_dir.join(latest_ptr_filename);
 
     if req.cache_refresh == CacheRefreshPolicy::UseCached
         && let Some((cached, _)) = try_load_valid_receipt(&latest_ptr_path, req, target_triple)?
@@ -189,10 +216,12 @@ pub fn resolve_github_latest_release(req: &GithubReleaseRequest<'_>) -> Result<R
 
     let release =
         fetch_latest_release_metadata(req.compiler_id, &req.source.github_repo, req.http)?;
-    let Some((selected_asset, archive_format)) = select_release_archive_asset_by(
+    let platform_tokens = req.platform.release_platform_tokens();
+    let Some((selected_asset, archive_format)) = select_flavored_release_archive_asset_by(
         &release.assets,
         |a| &a.name,
-        target_triple,
+        &platform_tokens,
+        &req.source.asset_prefixes,
         req.platform.preferred_archive_formats(),
     ) else {
         return Err(Error::ReleaseAssetNotFound {
@@ -204,10 +233,12 @@ pub fn resolve_github_latest_release(req: &GithubReleaseRequest<'_>) -> Result<R
         });
     };
 
+    let (slot_dir_name, receipt_filename) =
+        compute_cache_slot_names(req, &selected_asset.name, target_triple);
     let tag_slot_dir = repo_cache_dir
         .join(release.tag_name.as_str())
-        .join(target_triple);
-    let tag_receipt_path = tag_slot_dir.join(RECEIPT_FILENAME);
+        .join(slot_dir_name);
+    let tag_receipt_path = tag_slot_dir.join(&receipt_filename);
     if let Some((existing_tag_hit, receipt_json)) =
         try_load_valid_receipt(&tag_receipt_path, req, target_triple)?
     {
@@ -223,8 +254,44 @@ pub fn resolve_github_latest_release(req: &GithubReleaseRequest<'_>) -> Result<R
         (selected_asset, archive_format),
         target_triple,
         &repo_cache_dir,
-        &tag_slot_dir,
+        (&tag_slot_dir, &receipt_filename),
         &latest_ptr_path,
+    )
+}
+
+/// Computes the cache slot subdirectory and receipt filename for `selected_asset`.
+///
+/// When `asset_prefixes` is empty, preserves single-flavor `<target_triple>` and `.cbench-toolchain.json`.
+/// When `asset_prefixes` is non-empty, shares `<matched_prefix>-<target_triple>` across all compiler IDs
+/// using the same multi-backend archive while storing `.cbench-toolchain-<compiler_id>.json` per binary.
+///
+/// # Arguments
+///
+/// * `req` - Active resolution request.
+/// * `asset_name` - Matched GitHub Release archive filename.
+/// * `target_triple` - Host Rust target triple.
+///
+/// # Returns
+///
+/// Returns `(slot_dir_name, receipt_filename)`.
+fn compute_cache_slot_names(
+    req: &GithubReleaseRequest<'_>,
+    asset_name: &ReleaseAssetName,
+    target_triple: &str,
+) -> (String, String) {
+    if req.source.asset_prefixes.is_empty() {
+        return (target_triple.to_string(), RECEIPT_FILENAME.to_string());
+    }
+    let lower_asset = asset_name.as_str().to_ascii_lowercase();
+    let matched_prefix = req
+        .source
+        .asset_prefixes
+        .iter()
+        .find(|p| lower_asset.starts_with(&format!("{}-", p.as_str())))
+        .map_or("flavored", |p| p.as_str());
+    (
+        format!("{matched_prefix}-{target_triple}"),
+        format!(".cbench-toolchain-{}.json", req.compiler_id),
     )
 }
 
@@ -274,8 +341,8 @@ fn fetch_latest_release_metadata(
 /// * `selected` - Selected `(asset_dto, archive_format)` pair.
 /// * `target_triple` - Host Rust target triple.
 /// * `repo_cache_dir` - Per-repository cache directory.
-/// * `tag_slot_dir` - Destination `<repo>/<tag>/<triple>` cache directory.
-/// * `latest_ptr_path` - Path to `latest-<triple>.json` pointer receipt.
+/// * `slot_and_receipt` - Destination `(tag_slot_dir, receipt_filename)` pair.
+/// * `latest_ptr_path` - Path to `latest-[<id>-]<triple>.json` pointer receipt.
 ///
 /// # Returns
 ///
@@ -290,9 +357,10 @@ fn download_verify_and_install(
     selected: (&GithubAssetDto, ArchiveFormat),
     target_triple: &str,
     repo_cache_dir: &Path,
-    tag_slot_dir: &Path,
+    slot_and_receipt: (&Path, &str),
     latest_ptr_path: &Path,
 ) -> Result<ResolvedToolchain> {
+    let (tag_slot_dir, receipt_filename) = slot_and_receipt;
     let (selected_asset, archive_format) = selected;
     let selected_name = &selected_asset.name;
     let archive_url = &selected_asset.browser_download_url;
@@ -325,8 +393,7 @@ fn download_verify_and_install(
         req.source.companion_layout,
         &executable_path,
         &install_root,
-        req.fs,
-        req.platform,
+        req.companion_context(),
     )
     .map_err(|reason| Error::ArchiveExtraction {
         archive_path: staged_archive,
@@ -356,7 +423,7 @@ fn download_verify_and_install(
         .and_then(|receipt_bytes| {
             req.fs.create_dir_all(repo_cache_dir)?;
             req.fs
-                .write_bytes(&tag_slot_dir.join(RECEIPT_FILENAME), &receipt_bytes)?;
+                .write_bytes(&tag_slot_dir.join(receipt_filename), &receipt_bytes)?;
             req.fs.write_bytes(latest_ptr_path, &receipt_bytes)
         })?;
 
@@ -497,8 +564,7 @@ fn try_load_valid_receipt(
         req.source.companion_layout,
         &executable_path,
         &receipt.install_root,
-        req.fs,
-        req.platform,
+        req.companion_context(),
     ) else {
         return Ok(None);
     };
