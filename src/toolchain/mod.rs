@@ -492,7 +492,7 @@ pub fn resolve_maintained_toolchain(
             ctx.fs,
             ctx.platform,
         ) {
-            SiblingProbeOutcome::Found(hit) => return Ok(hit),
+            SiblingProbeOutcome::Found(hit) => return Ok(*hit),
             SiblingProbeOutcome::Missed { reason } => {
                 tier_notes.push(format!(
                     "tier-1 sibling '../{}': {reason}",

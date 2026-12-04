@@ -8,7 +8,7 @@ use compiler_benchmarks::backend::hyperfine::{
 };
 use compiler_benchmarks::backend::native::NativeBackend;
 use compiler_benchmarks::backend::{MeasurementBackend, TimingConfig, resolve_backend};
-use compiler_benchmarks::io::{InMemoryFileSystem, StdFileSystem};
+use compiler_benchmarks::io::{FileSystem, InMemoryFileSystem, StdFileSystem};
 use compiler_benchmarks::platform::PlatformInfo;
 use compiler_benchmarks::process::{
     CommandOutput, CommandSpec, MockProcessRunner, MockSystemProbe, OsProcessRunner, OsSystemProbe,
@@ -262,9 +262,34 @@ fn hyperfine_backend_mocked_and_live_execution() -> Result<()> {
         "live measure >= 2 runs",
     )?;
 
-    // 2. Mocked HyperfineBackend v1 + stdin_file + non-zero exit + missing json + tempdir err + spawn err
-    let mem_fs = InMemoryFileSystem::new();
+    // 2. Deterministic mocked HyperfineBackend v2 happy path (covers `--metrics all` + JSON export read + parse)
+    let ok_fs = InMemoryFileSystem::new();
+    ok_fs.write_bytes(
+        Path::new("/virtual-tmp/work-1/hyperfine_results.json"),
+        br#"{"schema_version":2,"results":[{"measurements":[{"time_wall_clock":{"value":0.015}}]}]}"#,
+    )?;
     let mock_runner = MockProcessRunner::new();
+    mock_runner.push_captured(Ok(CommandOutput {
+        exit_code: Some(ExitStatusCode::SUCCESS),
+        stdout: String::new(),
+        stderr: String::new(),
+    }));
+    let v2_ver = DetectedVersion::try_from_probe_output("hyperfine 2.0.0")?;
+    let hf_v2 = HyperfineBackend::new(
+        PathBuf::from("/usr/bin/hyperfine"),
+        v2_ver,
+        &ok_fs,
+        &mock_runner,
+    );
+    let mocked_v2_stats = hf_v2.measure(&spec, &timing)?;
+    check(
+        mocked_v2_stats.wall_time_s.count.get() == 1
+            && mocked_v2_stats.backend_used.short_name() == "hyperfine",
+        "mocked v2 measure parsed exported JSON",
+    )?;
+
+    // 3. Mocked HyperfineBackend v1 + stdin_file + non-zero exit + missing json + tempdir err + spawn err
+    let mem_fs = InMemoryFileSystem::new();
     let v1_ver = DetectedVersion::try_from_probe_output("hyperfine 1.19.0")?;
     let hf_v1 = HyperfineBackend::new(
         PathBuf::from("/usr/bin/hyperfine"),
@@ -489,6 +514,17 @@ fn backend_resolution_policies() -> Result<()> {
         )
         .is_ok(),
         "HyperfineOnly ok",
+    )?;
+    check(
+        resolve_backend(
+            BackendSelection::Auto,
+            &mem_fs,
+            &mock_runner,
+            &ok_probe,
+            &linux,
+        )
+        .is_ok(),
+        "Auto selects HyperfineBackend when hyperfine probe succeeds",
     )?;
 
     Ok(())

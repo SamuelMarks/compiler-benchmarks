@@ -22,8 +22,8 @@ use crate::types::{
 pub enum SiblingProbeOutcome {
     /// Pre-built compiler binary and all companion runtime artifacts were located.
     Found(
-        /// Resolved sibling `WiP` toolchain metadata.
-        ResolvedToolchain,
+        /// Boxed resolved sibling `WiP` toolchain metadata.
+        Box<ResolvedToolchain>,
     ),
     /// Sibling repository was absent or had no pre-built binary/runtime in `target/`.
     Missed {
@@ -78,7 +78,7 @@ pub fn probe_sibling_wip(
             fs,
             platform,
         ) {
-            Ok(resolved) => return SiblingProbeOutcome::Found(resolved),
+            Ok(resolved) => return SiblingProbeOutcome::Found(Box::new(resolved)),
             Err(err) => {
                 last_reason = err.to_string();
             }
