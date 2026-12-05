@@ -149,7 +149,8 @@ Usage: cbench compilers [OPTIONS]
 | `--sibling-root <DIR>` | — | `..` | Parent directory searched for local WiP repositories (`../rook`, `../coblang`, `../olang`). |
 | `--resolution <POLICY>` | — | `sibling-first` | Resolution strategy: `sibling-first`, `sibling-only`, `github-release-only`, or `system-path-only`. |
 | `--offline` | — | `false` | Disable network access; use only local WiP, `PATH`, or already-cached GitHub Releases. |
-| `--refresh-releases` | — | `false` | Re-query GitHub `/releases/latest` even when a cached release installation exists. |
+| `--cache-refresh <POLICY>` | — | `check-latest` | Tier-2 cache refresh policy: `check-latest` (re-check `/releases/latest` with cached fallback on transient API errors), `use-cached`, or `force-refresh`. |
+| `--refresh-releases` | — | `false` | Shorthand for `--cache-refresh force-refresh` (strictly re-query GitHub `/releases/latest`). |
 | `--cache-dir <DIR>` | — | *(OS cache)* | Override directory storing cached GitHub Release binary toolchains. |
 
 **Examples:**
@@ -185,7 +186,8 @@ Usage: cbench verify [OPTIONS]
 | `--sibling-root <DIR>` | — | *(from `bench.toml` / `..`)* | Override parent directory searched for `../rook`, `../coblang`, `../olang`. |
 | `--resolution <POLICY>` | — | *(from `bench.toml`)* | Override resolution strategy (`sibling-first`, `sibling-only`, `github-release-only`, `system-path-only`). |
 | `--offline` | — | `false` | Disable GitHub network requests on Tier-2 cache misses. |
-| `--refresh-releases` | — | `false` | Re-check GitHub `/releases/latest` before reusing cached releases. |
+| `--cache-refresh <POLICY>` | — | *(from `bench.toml` / `check-latest`)* | Override Tier-2 cache refresh policy (`check-latest`, `use-cached`, `force-refresh`). |
+| `--refresh-releases` | — | `false` | Shorthand for `--cache-refresh force-refresh`. |
 | `--cache-dir <DIR>` | — | *(from `bench.toml` / OS cache)* | Override directory storing cached GitHub Release toolchains. |
 
 **Examples:**
@@ -229,7 +231,8 @@ Usage: cbench run [OPTIONS]
 | `--sibling-root <DIR>` | — | *(from `bench.toml` / `..`)* | Override parent directory searched for `../rook`, `../coblang`, `../olang`. |
 | `--resolution <POLICY>` | — | *(from `bench.toml`)* | Override resolution strategy (`sibling-first`, `sibling-only`, `github-release-only`, `system-path-only`). |
 | `--offline` | — | `false` | Disable GitHub network requests on Tier-2 cache misses. |
-| `--refresh-releases` | — | `false` | Re-check GitHub `/releases/latest` before reusing cached releases. |
+| `--cache-refresh <POLICY>` | — | *(from `bench.toml` / `check-latest`)* | Override Tier-2 cache refresh policy (`check-latest`, `use-cached`, `force-refresh`). |
+| `--refresh-releases` | — | `false` | Shorthand for `--cache-refresh force-refresh`. |
 | `--cache-dir <DIR>` | — | *(from `bench.toml` / OS cache)* | Override directory storing cached GitHub Release toolchains. |
 
 > **Tip — Primary Output vs. Sidecar Exports:**
@@ -446,6 +449,7 @@ stdout = { mode = "contains", value = "500500" }
 | `cache_dir` | `Option<PathBuf>` | `None` | Custom cache root for downloaded GitHub Release binary archives. |
 | `resolution_policy` | `Option<ResolutionPolicy>` | `"sibling-first"` | `"sibling-first"`, `"sibling-only"`, `"github-release-only"`, or `"system-path-only"`. |
 | `network_policy` | `Option<NetworkPolicy>` | `"allow-network"` | `"allow-network"` or `"offline"`. |
+| `cache_refresh_policy` | `Option<CacheRefreshPolicy>` | `"check-latest"` | `"check-latest"`, `"use-cached"`, or `"force-refresh"`. |
 | `checksum_policy` | `Option<ChecksumPolicy>` | `"verify-when-published"` | `"verify-when-published"`, `"require-sha256"`, or `"skip-checksum"`. |
 | `language_extensions` | `Map<String, LanguageId>` | `{}` | Registers custom extensions (leading `.` optional, case-insensitive). |
 

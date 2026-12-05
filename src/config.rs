@@ -15,9 +15,9 @@ use crate::io::{DirEntryInfo, FileSystem};
 use crate::model::{BenchmarkSuite, BenchmarkTest, CompilerSpec, OutputExpectation, StdoutMatcher};
 use crate::toolchain::DiscoveryConfig;
 use crate::types::{
-    BackendSelection, ChecksumPolicy, CommandArg, CompilerId, DurationSeconds, ExitStatusCode,
-    LanguageId, NetworkPolicy, OptimizationProfile, ResolutionPolicy, RunCount, SuiteName,
-    TargetBuildProfilePreference, TestKind, TestName, VerificationPolicy, WarmupCount,
+    BackendSelection, CacheRefreshPolicy, ChecksumPolicy, CommandArg, CompilerId, DurationSeconds,
+    ExitStatusCode, LanguageId, NetworkPolicy, OptimizationProfile, ResolutionPolicy, RunCount,
+    SuiteName, TargetBuildProfilePreference, TestKind, TestName, VerificationPolicy, WarmupCount,
 };
 
 /// Default minimum benchmark duration (`3.0` seconds, matching `hyperfine`).
@@ -79,6 +79,9 @@ pub struct SuiteManifestSection {
     /// Optional network policy (`"allow-network"` or `"offline"`).
     #[serde(default)]
     pub network_policy: Option<NetworkPolicy>,
+    /// Optional cache refresh policy (`"check-latest"`, `"use-cached"`, `"force-refresh"`).
+    #[serde(default)]
+    pub cache_refresh_policy: Option<CacheRefreshPolicy>,
     /// Optional SHA-256 verification policy (`"verify-when-published"`, `"require-sha256"`, `"skip-checksum"`).
     #[serde(default)]
     pub checksum_policy: Option<ChecksumPolicy>,
@@ -183,6 +186,7 @@ impl Default for SuiteManifestSection {
             cache_dir: None,
             resolution_policy: None,
             network_policy: None,
+            cache_refresh_policy: None,
             checksum_policy: None,
             build_from_source: false,
             language_extensions: BTreeMap::new(),
@@ -313,7 +317,7 @@ pub fn load_config(fs: &dyn FileSystem, manifest_path: &Path) -> Result<LoadedCo
         cache_dir: resolved_cache_dir,
         resolution_policy: doc.suite.resolution_policy.unwrap_or_default(),
         network_policy: doc.suite.network_policy.unwrap_or_default(),
-        cache_refresh: crate::types::CacheRefreshPolicy::UseCached,
+        cache_refresh: doc.suite.cache_refresh_policy.unwrap_or_default(),
         checksum_policy: doc.suite.checksum_policy.unwrap_or_default(),
         profile_preference: TargetBuildProfilePreference::for_optimization_profile(
             doc.suite.profile,

@@ -3755,15 +3755,119 @@ impl From<NetworkPolicy> for String {
     }
 }
 
-/// Controls whether cached GitHub release installations are reused immediately or re-checked.
+/// Controls whether cached GitHub release installations are re-checked against `/releases/latest` or reused immediately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(try_from = "String", into = "String")]
 pub enum CacheRefreshPolicy {
-    /// Reuse valid cached installations without querying GitHub.
+    /// Query `/releases/latest` when online to pick up new tags automatically, falling back to a valid cached release on transient API errors.
     #[default]
+    CheckLatest,
+    /// Reuse valid cached installations immediately without querying GitHub.
     UseCached,
-    /// Query GitHub `/releases/latest` even when a cached version exists.
+    /// Strictly query GitHub `/releases/latest` and surface API errors even when a cached version exists.
     ForceRefresh,
+}
+
+impl CacheRefreshPolicy {
+    /// Ordered array of all canonical [`CacheRefreshPolicy`] variants.
+    pub const ALL: [Self; 3] = [Self::CheckLatest, Self::UseCached, Self::ForceRefresh];
+
+    /// Canonical kebab-case identifier.
+    ///
+    /// # Returns
+    ///
+    /// Returns `"check-latest"`, `"use-cached"`, or `"force-refresh"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CheckLatest => "check-latest",
+            Self::UseCached => "use-cached",
+            Self::ForceRefresh => "force-refresh",
+        }
+    }
+}
+
+impl core::fmt::Display for CacheRefreshPolicy {
+    /// Formats the canonical cache refresh policy identifier.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// Returns `core::fmt::Result`.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CacheRefreshPolicy {
+    /// Error returned when `raw` is unrecognized.
+    type Err = Error;
+
+    /// Parses `"check-latest"`, `"use-cached"`, or `"force-refresh"` (plus `"auto"`, `"cached"`, `"always"` aliases).
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Candidate cache refresh policy string.
+    ///
+    /// # Returns
+    ///
+    /// Returns the matching [`CacheRefreshPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidIdentifier`] when unrecognized.
+    fn from_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "check-latest" | "auto" => Ok(Self::CheckLatest),
+            "use-cached" | "cached" => Ok(Self::UseCached),
+            "force-refresh" | "always" => Ok(Self::ForceRefresh),
+            _ => Err(Error::InvalidIdentifier {
+                kind: "cache_refresh_policy",
+                value: raw.to_string(),
+                reason: "expected one of: check-latest, use-cached, force-refresh",
+            }),
+        }
+    }
+}
+
+impl TryFrom<String> for CacheRefreshPolicy {
+    /// Error returned when `value` is unrecognized.
+    type Error = Error;
+
+    /// Parses an owned `String` into a [`CacheRefreshPolicy`].
+    ///
+    /// # Arguments
+    ///
+    /// * `value` - Candidate cache refresh policy string.
+    ///
+    /// # Returns
+    ///
+    /// Returns the parsed [`CacheRefreshPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidIdentifier`] when unrecognized.
+    fn try_from(value: String) -> Result<Self> {
+        Self::from_str(&value)
+    }
+}
+
+impl From<CacheRefreshPolicy> for String {
+    /// Converts `value` into its canonical owned `String`.
+    ///
+    /// # Arguments
+    ///
+    /// * `value` - Cache refresh policy variant.
+    ///
+    /// # Returns
+    ///
+    /// Returns `value.as_str().to_string()`.
+    fn from(value: CacheRefreshPolicy) -> Self {
+        value.as_str().to_string()
+    }
 }
 
 /// Policy governing cryptographic SHA-256 verification of downloaded release archives.

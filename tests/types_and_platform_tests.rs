@@ -529,7 +529,7 @@ fn git_commit_archive_format_and_resolution_policy_enums() -> Result<()> {
         "profile pref",
     )?;
     check(
-        CacheRefreshPolicy::default() == CacheRefreshPolicy::UseCached
+        CacheRefreshPolicy::default() == CacheRefreshPolicy::CheckLatest
             && CacheRefreshPolicy::UseCached != CacheRefreshPolicy::ForceRefresh,
         "cache refresh",
     )?;
@@ -597,6 +597,27 @@ fn resolution_network_checksum_and_origin_policy_enums() -> Result<()> {
         "default cs",
     )?;
     check(ChecksumPolicy::from_str("invalid").is_err(), "bad cs")?;
+
+    for cr in CacheRefreshPolicy::ALL {
+        let s = cr.to_string();
+        let parsed = CacheRefreshPolicy::from_str(&s)?;
+        let via_json: CacheRefreshPolicy = serde_json::from_str(&serde_json::to_string(&cr)?)?;
+        check(
+            parsed == cr && via_json == cr,
+            "cache refresh policy roundtrip",
+        )?;
+    }
+    check(
+        CacheRefreshPolicy::from_str("auto")? == CacheRefreshPolicy::CheckLatest
+            && CacheRefreshPolicy::from_str("cached")? == CacheRefreshPolicy::UseCached
+            && CacheRefreshPolicy::from_str("always")? == CacheRefreshPolicy::ForceRefresh,
+        "cache refresh aliases",
+    )?;
+    check(
+        CacheRefreshPolicy::from_str("invalid").is_err()
+            && serde_json::from_str::<CacheRefreshPolicy>("\"invalid\"").is_err(),
+        "bad cache refresh",
+    )?;
 
     for orig in [
         CompilerOriginKind::SystemPath,

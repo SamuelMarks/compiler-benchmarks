@@ -105,7 +105,10 @@ struct ResolutionCliArgs {
     /// Disable network access; use only local `WiP`, `PATH`, or already-cached GitHub Releases.
     #[arg(long)]
     offline: bool,
-    /// Re-query GitHub `/releases/latest` even when a cached release installation exists.
+    /// Cache refresh policy (`check-latest`, `use-cached`, `force-refresh`).
+    #[arg(long)]
+    cache_refresh: Option<String>,
+    /// Shorthand for `--cache-refresh force-refresh` (strictly re-query GitHub `/releases/latest`).
     #[arg(long)]
     refresh_releases: bool,
     /// Override directory storing cached GitHub Release binary toolchains.
@@ -432,7 +435,7 @@ fn handle_init(args: &InitArgs, stdout: &mut dyn Write, fs: &dyn FileSystem) -> 
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidIdentifier`] if `--resolution` specifies an unknown policy.
+/// Returns [`Error::InvalidIdentifier`] if `--resolution` or `--cache-refresh` specifies an unknown policy.
 fn merge_discovery_cli_args(
     mut base: DiscoveryConfig,
     cli_res: &ResolutionCliArgs,
@@ -452,6 +455,9 @@ fn merge_discovery_cli_args(
     }
     if cli_res.offline {
         base.network_policy = NetworkPolicy::OfflineCacheOnly;
+    }
+    if let Some(raw_refresh) = &cli_res.cache_refresh {
+        base.cache_refresh = raw_refresh.parse::<CacheRefreshPolicy>()?;
     }
     if cli_res.refresh_releases {
         base.cache_refresh = CacheRefreshPolicy::ForceRefresh;

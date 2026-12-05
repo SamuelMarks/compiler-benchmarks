@@ -335,12 +335,13 @@ args = ["1"]
     )?;
     let bare_loaded = load_config(&fs, Path::new("bench.toml"))?;
     check(
-        bare_loaded
-            .suite
-            .tests
-            .values()
-            .next()
-            .is_some_and(|t| t.expectation.exit_code == ExitStatusCode::SUCCESS),
+        bare_loaded.discovery.cache_refresh == compiler_benchmarks::CacheRefreshPolicy::CheckLatest
+            && bare_loaded
+                .suite
+                .tests
+                .values()
+                .next()
+                .is_some_and(|t| t.expectation.exit_code == ExitStatusCode::SUCCESS),
         "bare bench.toml loaded",
     )?;
 
@@ -453,6 +454,7 @@ sibling_root = "/custom/siblings"
 cache_dir = "/custom/cache"
 resolution_policy = "sibling-only"
 network_policy = "offline"
+cache_refresh_policy = "use-cached"
 checksum_policy = "require-sha256"
 
 [[compilers]]
@@ -474,6 +476,7 @@ sources = { r = "/proj/fib.R" }
         loaded.discovery.cache_dir == Some(PathBuf::from("/custom/cache"))
             && loaded.discovery.resolution_policy == ResolutionPolicy::SiblingOnly
             && loaded.discovery.network_policy == NetworkPolicy::OfflineCacheOnly
+            && loaded.discovery.cache_refresh == compiler_benchmarks::CacheRefreshPolicy::UseCached
             && loaded.discovery.checksum_policy == ChecksumPolicy::RequireSha256
             && loaded
                 .discovery

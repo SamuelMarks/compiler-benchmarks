@@ -191,6 +191,7 @@ mode = { kind = "direct_interpret", run_template = ["{input}"] }
         &["cbench", "compilers", "--language", "bad slug"][..],
         &["cbench", "compilers", "--config", "/missing.toml"][..],
         &["cbench", "compilers", "--resolution", "bad-policy"][..],
+        &["cbench", "compilers", "--cache-refresh", "bad-policy"][..],
     ] {
         check(
             invoke_cli(bad, &fs, &runner, &probe) == ExitCode::FAILURE,
@@ -219,6 +220,47 @@ mode = { kind = "direct_interpret", run_template = ["{input}"] }
         "compilers with all resolution flags ok",
     )?;
 
+    Ok(())
+}
+
+/// Tests `--cache-refresh` CLI flag overrides with and without `--refresh-releases`.
+#[cfg(feature = "cli")]
+#[test]
+fn cli_compilers_cache_refresh_flags() -> Result<()> {
+    let fs = InMemoryFileSystem::new();
+    let runner = MockProcessRunner::new();
+    let probe = MockSystemProbe::new();
+
+    check(
+        invoke_cli(
+            &[
+                "cbench",
+                "compilers",
+                "--resolution",
+                "sibling-only",
+                "--cache-refresh",
+                "use-cached",
+            ],
+            &fs,
+            &runner,
+            &probe,
+        ) == ExitCode::SUCCESS
+            && invoke_cli(
+                &[
+                    "cbench",
+                    "compilers",
+                    "--resolution",
+                    "sibling-only",
+                    "--cache-refresh",
+                    "use-cached",
+                    "--refresh-releases",
+                ],
+                &fs,
+                &runner,
+                &probe,
+            ) == ExitCode::SUCCESS,
+        "compilers --cache-refresh flags ok",
+    )?;
     Ok(())
 }
 

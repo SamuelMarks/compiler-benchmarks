@@ -499,12 +499,12 @@ flowchart TD
     SysPath -- "Missed & SystemPathOnly" --> ErrAll
     SysPath -- "Missed & SiblingFirst" --> GhTier
 
-    Pol -- "GithubReleaseOnly" --> GhTier{"Valid .cbench-toolchain.json in cache\n& CacheRefreshPolicy::UseCached?"}
-    GhTier -- "Yes" --> OutGhCache(["ResolvedToolchain (GithubRelease cached)"])
-    GhTier -- "No" --> NetCheck{"NetworkPolicy::AllowNetwork?"}
-    NetCheck -- "OfflineCacheOnly" --> ErrAll
-    NetCheck -- "AllowNetwork" --> GhApi["GET /repos/SamuelMarks/{repo}/releases/latest\nSelect binary archive for rust_target_triple (never source tarball)"]
-    GhApi --> Verify["Download archive + verify SHA-256 (.sha256 / SHA256SUMS.txt)\nValidate paths & unpack bin/ lib/ include/ share/\nWrite .cbench-toolchain.json + latest-{triple}.json"]
+    Pol -- "GithubReleaseOnly" --> GhTier{"OfflineCacheOnly OR\nCacheRefreshPolicy::UseCached?"}
+    GhTier -- "Yes & Valid latest-{triple}.json" --> OutGhCache(["ResolvedToolchain (GithubRelease cached)"])
+    GhTier -- "Miss & OfflineCacheOnly" --> ErrAll
+    GhTier -- "CheckLatest / ForceRefresh / Cold UseCached" --> GhApi["GET /repos/SamuelMarks/{repo}/releases/latest (memoized per URL)\nSelect binary archive for rust_target_triple (never source tarball)"]
+    GhApi -- "Transient GithubApi Err & CheckLatest & Valid Cache" --> OutGhCache
+    GhApi --> Verify["Reuse existing <tag>/<slot> receipt if unchanged, else:\nDownload archive + verify SHA-256 (.sha256 / SHA256SUMS.txt)\nValidate paths & unpack bin/ lib/ include/ share/\nWrite .cbench-toolchain.json + latest-{triple}.json"]
     Verify --> OutGhNew(["ResolvedToolchain (CompilerSourceOrigin::GithubRelease)"])
 ```
 

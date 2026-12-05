@@ -123,7 +123,7 @@ pub struct GithubReleaseRequest<'a> {
     pub cache_root: &'a Path,
     /// Network access policy (`AllowNetwork` vs `OfflineCacheOnly`).
     pub network_policy: NetworkPolicy,
-    /// Cache reuse policy (`UseCached` vs `ForceRefresh`).
+    /// Cache refresh policy (`CheckLatest`, `UseCached`, or `ForceRefresh`).
     pub cache_refresh: CacheRefreshPolicy,
     /// SHA-256 verification policy.
     pub checksum_policy: ChecksumPolicy,
@@ -196,26 +196,37 @@ pub fn resolve_github_latest_release(req: &GithubReleaseRequest<'_>) -> Result<R
     };
     let latest_ptr_path = repo_cache_dir.join(latest_ptr_filename);
 
-    if req.cache_refresh == CacheRefreshPolicy::UseCached
-        && let Some((cached, _)) = try_load_valid_receipt(&latest_ptr_path, req, target_triple)?
+    if req.network_policy == NetworkPolicy::OfflineCacheOnly
+        || req.cache_refresh == CacheRefreshPolicy::UseCached
     {
-        return Ok(cached);
-    }
-
-    if req.network_policy == NetworkPolicy::OfflineCacheOnly {
-        return try_load_valid_receipt(&latest_ptr_path, req, target_triple)?
-            .map(|(cached, _)| cached)
-            .ok_or_else(|| Error::ToolchainCache {
+        if let Some((cached, _)) = try_load_valid_receipt(&latest_ptr_path, req, target_triple)? {
+            return Ok(cached);
+        }
+        if req.network_policy == NetworkPolicy::OfflineCacheOnly {
+            return Err(Error::ToolchainCache {
                 cache_path: latest_ptr_path,
                 reason: format!(
                     "offline mode enabled and no cached GitHub release found for '{}' ({target_triple})",
                     req.source.github_repo
                 ),
             });
+        }
     }
 
     let release =
-        fetch_latest_release_metadata(req.compiler_id, &req.source.github_repo, req.http)?;
+        match fetch_latest_release_metadata(req.compiler_id, &req.source.github_repo, req.http) {
+            Ok(dto) => dto,
+            Err(err) => {
+                if req.cache_refresh == CacheRefreshPolicy::CheckLatest
+                    && matches!(err, Error::GithubApi { .. })
+                    && let Some((cached, _)) =
+                        try_load_valid_receipt(&latest_ptr_path, req, target_triple)?
+                {
+                    return Ok(cached);
+                }
+                return Err(err);
+            }
+        };
     let platform_tokens = req.platform.release_platform_tokens();
     let candidates = select_all_flavored_release_archive_assets_by(
         &release.assets,

@@ -24,8 +24,8 @@ use crate::process::{ProcessRunner, SystemProbe};
 pub use crate::toolchain::github::ReleaseStability;
 use crate::toolchain::github::{GithubReleaseRequest, resolve_github_latest_release};
 use crate::toolchain::http::{
-    ArchiveExtractor, CurlReleaseHttpClient, EnvLookup, OsEnvLookup, ProcessArchiveExtractor,
-    ReleaseHttpClient,
+    ArchiveExtractor, CurlReleaseHttpClient, EnvLookup, MemoizingReleaseHttpClient, OsEnvLookup,
+    ProcessArchiveExtractor, ReleaseHttpClient,
 };
 use crate::toolchain::sibling::{SiblingProbeOutcome, probe_sibling_wip};
 use crate::types::{
@@ -316,7 +316,7 @@ pub struct DiscoveryConfig {
 }
 
 impl Default for DiscoveryConfig {
-    /// Defaults to `[".."]` sibling root, `SiblingFirstThenGithub`, `AllowNetwork`, `UseCached`, `VerifyWhenPublished`, and `ReleasePreferred`.
+    /// Defaults to `[".."]` sibling root, `SiblingFirstThenGithub`, `AllowNetwork`, `CheckLatest`, `VerifyWhenPublished`, and `ReleasePreferred`.
     ///
     /// # Returns
     ///
@@ -327,7 +327,7 @@ impl Default for DiscoveryConfig {
             cache_dir: None,
             resolution_policy: ResolutionPolicy::SiblingFirstThenGithub,
             network_policy: NetworkPolicy::AllowNetwork,
-            cache_refresh: CacheRefreshPolicy::UseCached,
+            cache_refresh: CacheRefreshPolicy::CheckLatest,
             checksum_policy: ChecksumPolicy::VerifyWhenPublished,
             profile_preference: TargetBuildProfilePreference::ReleasePreferred,
         }
@@ -523,7 +523,8 @@ where
     F: FnOnce(&ResolverContext<'_>) -> R,
 {
     let env = OsEnvLookup::new();
-    let http = CurlReleaseHttpClient::new(runner, &env, platform);
+    let curl_http = CurlReleaseHttpClient::new(runner, &env, platform);
+    let http = MemoizingReleaseHttpClient::new(&curl_http);
     let extractor = ProcessArchiveExtractor::new(fs, runner);
     let ctx = ResolverContext::new(discovery, fs, probe, &http, &extractor, &env, platform);
     callback(&ctx)

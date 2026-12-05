@@ -22,9 +22,9 @@ use compiler_benchmarks::toolchain::github::{
     resolve_github_latest_release,
 };
 use compiler_benchmarks::toolchain::http::{
-    ArchiveExtractor, CurlReleaseHttpClient, EnvLookup, MapEnvLookup, MockArchiveExtractor,
-    MockReleaseHttpClient, OsEnvLookup, ProcessArchiveExtractor, ReleaseHttpClient,
-    validate_archive_entry_path,
+    ArchiveExtractor, CurlReleaseHttpClient, EnvLookup, MapEnvLookup, MemoizingReleaseHttpClient,
+    MockArchiveExtractor, MockReleaseHttpClient, OsEnvLookup, ProcessArchiveExtractor,
+    ReleaseHttpClient, validate_archive_entry_path,
 };
 use compiler_benchmarks::toolchain::sha256::{
     compute_sha256, parse_sha256_manifest, verify_file_sha256,
@@ -3449,5 +3449,274 @@ fn edg_flavored_github_release_companion_failure_falls_back_to_secondary_flavor(
         })
         .is_err(),
         "returns Err when every candidate flavor fails companion verification",
+    )
+}
+
+/// Test [`ReleaseHttpClient`] returning a non-[`Error::GithubApi`] error from [`Self::get_text`].
+#[derive(Debug)]
+struct NonGithubErrorHttpClient;
+
+impl ReleaseHttpClient for NonGithubErrorHttpClient {
+    /// Returns [`Error::ConfigValidation`] to exercise non-API error passthrough in [`MemoizingReleaseHttpClient`].
+    ///
+    /// # Arguments
+    ///
+    /// * `_repo` - Unused repository slug.
+    /// * `_url` - Unused request URL.
+    ///
+    /// # Returns
+    ///
+    /// Always returns `Err(Error::ConfigValidation)`.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`Error::ConfigValidation`].
+    fn get_text(&self, _repo: &GithubRepoSlug, _url: &DownloadUrl) -> Result<String> {
+        Err(Error::ConfigValidation {
+            message: "synthetic non-github-api failure".to_string(),
+        })
+    }
+
+    /// No-op binary download implementation for trait completeness.
+    ///
+    /// # Arguments
+    ///
+    /// * `_compiler_id` - Unused compiler identifier.
+    /// * `_url` - Unused download URL.
+    /// * `_dest_path` - Unused destination path.
+    ///
+    /// # Returns
+    ///
+    /// Always returns `Ok(())`.
+    ///
+    /// # Errors
+    ///
+    /// Never returns an error.
+    fn download_to_path(
+        &self,
+        _compiler_id: &CompilerId,
+        _url: &DownloadUrl,
+        _dest_path: &Path,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Tests [`MemoizingReleaseHttpClient`] URL caching across `Ok`, `GithubApi`, non-API errors, and binary downloads.
+#[test]
+fn memoizing_release_http_client_caches_responses_and_errors() -> Result<()> {
+    let rook_id = CompilerId::try_new("rook")?;
+    let rook_repo = GithubRepoSlug::try_new("SamuelMarks/rook")?;
+    let api_url = rook_repo.latest_release_api_url();
+    let miss_url =
+        DownloadUrl::try_new("https://api.github.com/repos/SamuelMarks/missing/releases/latest")?;
+    let v1_bin_url = DownloadUrl::try_new(
+        "https://github.com/SamuelMarks/rook/releases/download/v0.1.0/rook-v0.1.0-aarch64-apple-darwin.tar.gz",
+    )?;
+
+    let mem_fs = InMemoryFileSystem::new();
+    let mut raw_http = MockReleaseHttpClient::new(&mem_fs);
+    raw_http.register_text(api_url.clone(), r#"{"tag_name":"v0.1.0"}"#);
+    raw_http.register_binary(v1_bin_url.clone(), b"archive_v1".to_vec());
+    let memo = MemoizingReleaseHttpClient::new(&raw_http);
+    check(
+        memo.get_text(&rook_repo, &api_url)? == r#"{"tag_name":"v0.1.0"}"#
+            && memo.get_text(&rook_repo, &api_url)? == r#"{"tag_name":"v0.1.0"}"#
+            && raw_http.request_count() == 1,
+        "MemoizingReleaseHttpClient caches Ok text response",
+    )?;
+    check(
+        matches!(
+            memo.get_text(&rook_repo, &miss_url),
+            Err(Error::GithubApi {
+                status_code: Some(404),
+                ..
+            })
+        ) && matches!(
+            memo.get_text(&rook_repo, &miss_url),
+            Err(Error::GithubApi {
+                status_code: Some(404),
+                ..
+            })
+        ) && raw_http.request_count() == 2,
+        "MemoizingReleaseHttpClient caches GithubApi error response",
+    )?;
+    memo.download_to_path(&rook_id, &v1_bin_url, Path::new("/dl/rook.tar.gz"))?;
+    check(
+        mem_fs.exists(Path::new("/dl/rook.tar.gz")) && raw_http.request_count() == 3,
+        "MemoizingReleaseHttpClient delegates download_to_path",
+    )?;
+    let non_gh = NonGithubErrorHttpClient;
+    non_gh.download_to_path(&rook_id, &v1_bin_url, Path::new("/dl/noop"))?;
+    let memo_non_gh = MemoizingReleaseHttpClient::new(&non_gh);
+    check(
+        matches!(
+            memo_non_gh.get_text(&rook_repo, &api_url),
+            Err(Error::ConfigValidation { .. })
+        ),
+        "MemoizingReleaseHttpClient passes through non-GithubApi errors",
+    )
+}
+
+/// Tests [`CacheRefreshPolicy::CheckLatest`] cold-cache install, same-tag slot reuse, and automatic upgrade on new tag.
+#[test]
+fn check_latest_auto_upgrades_and_reuses_same_tag_slot() -> Result<()> {
+    let mac = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
+    let rook_id = CompilerId::try_new("rook")?;
+    let rook_bins = [BinaryName::try_new("rook")?];
+    let rook_src = maintained_spec(
+        "rook",
+        "SamuelMarks/rook",
+        CompanionLayout::StandaloneBinary,
+    )?;
+    let api_url = rook_src.github_repo.latest_release_api_url();
+    let v1_bin_url = DownloadUrl::try_new(
+        "https://github.com/SamuelMarks/rook/releases/download/v0.1.0/rook-v0.1.0-aarch64-apple-darwin.tar.gz",
+    )?;
+    let v2_bin_url = DownloadUrl::try_new(
+        "https://github.com/SamuelMarks/rook/releases/download/v0.2.0/rook-v0.2.0-aarch64-apple-darwin.tar.gz",
+    )?;
+
+    let fs = InMemoryFileSystem::new();
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
+    let extractor = MockArchiveExtractor::new(&fs).with_file("bin/rook", b"rook_exe");
+
+    let mut v1_http = MockReleaseHttpClient::new(&fs);
+    v1_http.register_text(
+        api_url.clone(),
+        r#"{"tag_name":"v0.1.0","assets":[{"name":"rook-v0.1.0-aarch64-apple-darwin.tar.gz","browser_download_url":"https://github.com/SamuelMarks/rook/releases/download/v0.1.0/rook-v0.1.0-aarch64-apple-darwin.tar.gz"}]}"#,
+    );
+    v1_http.register_binary(v1_bin_url, b"tar_v1".to_vec());
+    let base_req = GithubReleaseRequest {
+        compiler_id: &rook_id,
+        binaries: &rook_bins,
+        source: &rook_src,
+        cache_root: Path::new("/cache"),
+        network_policy: NetworkPolicy::AllowNetwork,
+        cache_refresh: CacheRefreshPolicy::CheckLatest,
+        checksum_policy: ChecksumPolicy::SkipChecksum,
+        fs: &fs,
+        probe: &probe,
+        env: &env,
+        http: &v1_http,
+        extractor: &extractor,
+        platform: &mac,
+    };
+    let v1_resolved = resolve_github_latest_release(&base_req)?;
+    let v1_again = resolve_github_latest_release(&base_req)?;
+    check(
+        v1_resolved.origin.summary_label() == "github-release (SamuelMarks/rook@v0.1.0)"
+            && v1_again == v1_resolved
+            && v1_http.request_count() == 3,
+        "CheckLatest installs v0.1.0 then reuses slot without re-downloading",
+    )?;
+
+    let mut v2_http = MockReleaseHttpClient::new(&fs);
+    v2_http.register_text(
+        api_url,
+        r#"{"tag_name":"v0.2.0","assets":[{"name":"rook-v0.2.0-aarch64-apple-darwin.tar.gz","browser_download_url":"https://github.com/SamuelMarks/rook/releases/download/v0.2.0/rook-v0.2.0-aarch64-apple-darwin.tar.gz"}]}"#,
+    );
+    v2_http.register_binary(v2_bin_url, b"tar_v2".to_vec());
+    let v2_resolved = resolve_github_latest_release(&GithubReleaseRequest {
+        http: &v2_http,
+        ..base_req
+    })?;
+    check(
+        v2_resolved.origin.summary_label() == "github-release (SamuelMarks/rook@v0.2.0)",
+        "CheckLatest automatically upgrades to v0.2.0",
+    )
+}
+
+/// Tests [`CacheRefreshPolicy::CheckLatest`] fallback on transient `GithubApi` errors vs cold-cache, 404, `ForceRefresh`, and corrupt receipts.
+#[test]
+fn check_latest_falls_back_on_transient_api_errors() -> Result<()> {
+    let mac = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
+    let rook_id = CompilerId::try_new("rook")?;
+    let rook_bins = [BinaryName::try_new("rook")?];
+    let rook_src = maintained_spec(
+        "rook",
+        "SamuelMarks/rook",
+        CompanionLayout::StandaloneBinary,
+    )?;
+    let api_url = rook_src.github_repo.latest_release_api_url();
+    let v2_bin_url = DownloadUrl::try_new(
+        "https://github.com/SamuelMarks/rook/releases/download/v0.2.0/rook-v0.2.0-aarch64-apple-darwin.tar.gz",
+    )?;
+
+    let fs = InMemoryFileSystem::new();
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
+    let extractor = MockArchiveExtractor::new(&fs).with_file("bin/rook", b"rook_exe");
+
+    let mut err_http = MockReleaseHttpClient::new(&fs);
+    err_http.register_text_error(api_url.clone(), Some(503), "service unavailable");
+    let base_req = GithubReleaseRequest {
+        compiler_id: &rook_id,
+        binaries: &rook_bins,
+        source: &rook_src,
+        cache_root: Path::new("/cache"),
+        network_policy: NetworkPolicy::AllowNetwork,
+        cache_refresh: CacheRefreshPolicy::CheckLatest,
+        checksum_policy: ChecksumPolicy::SkipChecksum,
+        fs: &fs,
+        probe: &probe,
+        env: &env,
+        http: &err_http,
+        extractor: &extractor,
+        platform: &mac,
+    };
+    check(
+        matches!(
+            resolve_github_latest_release(&base_req),
+            Err(Error::GithubApi {
+                status_code: Some(503),
+                ..
+            })
+        ),
+        "CheckLatest propagates GithubApi error on cold cache",
+    )?;
+
+    let mut v2_http = MockReleaseHttpClient::new(&fs);
+    v2_http.register_text(
+        api_url,
+        r#"{"tag_name":"v0.2.0","assets":[{"name":"rook-v0.2.0-aarch64-apple-darwin.tar.gz","browser_download_url":"https://github.com/SamuelMarks/rook/releases/download/v0.2.0/rook-v0.2.0-aarch64-apple-darwin.tar.gz"}]}"#,
+    );
+    v2_http.register_binary(v2_bin_url, b"tar_v2".to_vec());
+    let v2_resolved = resolve_github_latest_release(&GithubReleaseRequest {
+        http: &v2_http,
+        ..base_req
+    })?;
+    check(
+        resolve_github_latest_release(&base_req)? == v2_resolved,
+        "CheckLatest falls back to cached v0.2.0 on transient GithubApi error",
+    )?;
+    check(
+        matches!(
+            resolve_github_latest_release(&GithubReleaseRequest {
+                cache_refresh: CacheRefreshPolicy::ForceRefresh,
+                ..base_req
+            }),
+            Err(Error::GithubApi { .. })
+        ) && matches!(
+            resolve_github_latest_release(&GithubReleaseRequest {
+                http: &MockReleaseHttpClient::new(&fs),
+                ..base_req
+            }),
+            Err(Error::NoTaggedReleaseFound { .. })
+        ),
+        "ForceRefresh surfaces GithubApi and CheckLatest does not mask 404",
+    )?;
+
+    fs.write_bytes(
+        Path::new("/cache/toolchains/SamuelMarks-rook/latest-aarch64-apple-darwin.json"),
+        b"{bad json",
+    )?;
+    check(
+        matches!(
+            resolve_github_latest_release(&base_req),
+            Err(Error::ToolchainCache { .. })
+        ),
+        "CheckLatest surfaces corrupt latest receipt error during API fallback",
     )
 }

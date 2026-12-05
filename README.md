@@ -117,13 +117,13 @@ For maintained compilers (`rook`, `rook-jit`, `coblang`, `olang`)—and any cust
 
 1. **Tier 1 — Sibling WiP Repository (`../rook`, `../coblang`, `../olang`):** Inspects `Cargo.toml`, `.git/HEAD` (recording untagged vs. tagged provenance), pre-built binaries under `target/[<triple>/]{release,debug}`, and companion runtimes (`libcoblang_rt.*` for `coblang`; `libolang_rt.a` + `stdlib/stdlib.ml` for `olang`).
 2. **System `PATH`:** Falls back to `PATH` and OS-specific search directories when permitted by `ResolutionPolicy`.
-3. **Tier 2 — GitHub Latest Tagged Binary Release:** Queries `https://api.github.com/repos/SamuelMarks/<repo>/releases/latest` (honoring `GITHUB_TOKEN` / `GH_TOKEN`), selects the pre-built binary archive matching `PlatformInfo::rust_target_triple`, verifies its cryptographic SHA-256 digest against `<asset>.sha256` or `SHA256SUMS.txt`, extracts `bin/`, `lib/`, `include/`, and `share/`, and caches the unpacked toolchain with a `.cbench-toolchain.json` receipt.
+3. **Tier 2 — GitHub Latest Tagged Binary Release:** Queries `https://api.github.com/repos/SamuelMarks/<repo>/releases/latest` (honoring `GITHUB_TOKEN` / `GH_TOKEN` and memoizing per-repository metadata within each CLI run), selects the pre-built binary archive matching `PlatformInfo::rust_target_triple`, reuses an already-extracted `<tag>/<triple>/` cache slot when the latest tag is unchanged, or verifies SHA-256 (`<asset>.sha256` / `SHA256SUMS.txt`), extracts `bin/`, `lib/`, `include/`, and `share/`, and updates `.cbench-toolchain.json` + `latest-<triple>.json`.
 
 Control resolution via CLI flags (`cbench compilers`, `cbench verify`, `cbench run`) or `[suite]` / `[compilers.source]` in `bench.toml`:
 - `--sibling-root <DIR>` / `suite.sibling_root`: Explicit parent directory searched for `rook/`, `coblang/`, `olang/`.
 - `--resolution <sibling-first|sibling-only|github-release-only|system-path-only>` / `suite.resolution_policy`: Override tier precedence.
 - `--offline` / `suite.network_policy = "offline"`: Restrict Tier 2 strictly to already-cached releases with zero network calls.
-- `--refresh-releases`: Re-query GitHub `/releases/latest` even when a valid cached release receipt exists.
+- `--cache-refresh <check-latest|use-cached|force-refresh>` / `suite.cache_refresh_policy`: Control whether Tier 2 re-checks `/releases/latest` when online (`check-latest`, default, with cached fallback on transient API errors), reuses cached pointers immediately (`use-cached`), or strictly enforces online refresh (`force-refresh`, also aliased as `--refresh-releases`).
 - `--cache-dir <DIR>` / `suite.cache_dir`: Override local toolchain cache directory (also configurable via `CBENCH_CACHE_DIR`).
 
 ---

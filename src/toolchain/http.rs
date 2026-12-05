@@ -340,6 +340,128 @@ impl ReleaseHttpClient for CurlReleaseHttpClient<'_> {
     }
 }
 
+/// Memoized `get_text` outcome (`Ok(utf8_body)` or `Err((status_code, message))`).
+type MemoizedTextOutcome = core::result::Result<String, (Option<u16>, String)>;
+
+/// Session-scoped [`ReleaseHttpClient`] decorator memoizing [`Self::get_text`] responses by URL.
+///
+/// Prevents redundant `/releases/latest` and `SHA256SUMS.txt` requests within a single CLI run
+/// when multiple compiler pipelines share the same upstream GitHub repository (such as `rook` +
+/// `rook-jit` or the 12 EDG C/C++ pipelines).
+#[derive(Debug)]
+pub struct MemoizingReleaseHttpClient<'a> {
+    /// Underlying transport client executing uncached HTTPS requests.
+    inner: &'a dyn ReleaseHttpClient,
+    /// Memoized UTF-8 text responses (`Ok(body)` or `Err((status_code, message))`) keyed by URL.
+    text_cache: Mutex<BTreeMap<DownloadUrl, MemoizedTextOutcome>>,
+}
+
+impl<'a> MemoizingReleaseHttpClient<'a> {
+    /// Wraps `inner` in an empty session-scoped [`MemoizingReleaseHttpClient`].
+    ///
+    /// # Arguments
+    ///
+    /// * `inner` - Underlying [`ReleaseHttpClient`] transport.
+    ///
+    /// # Returns
+    ///
+    /// Returns a new [`MemoizingReleaseHttpClient`].
+    #[must_use]
+    pub fn new(inner: &'a dyn ReleaseHttpClient) -> Self {
+        Self {
+            inner,
+            text_cache: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl ReleaseHttpClient for MemoizingReleaseHttpClient<'_> {
+    /// Returns a memoized UTF-8 text response for `url`, or fetches and caches it from `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `repo` - Target [`GithubRepoSlug`] reported in diagnostics.
+    /// * `url` - Validated HTTPS endpoint URL.
+    ///
+    /// # Returns
+    ///
+    /// Returns the UTF-8 response body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::GithubApi`] (or any non-API [`Error`] from `self.inner`) on failure.
+    fn get_text(&self, repo: &GithubRepoSlug, url: &DownloadUrl) -> Result<String> {
+        {
+            let guard = self
+                .text_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = guard.get(url) {
+                return match cached {
+                    Ok(body) => Ok(body.clone()),
+                    Err((status_code, message)) => Err(Error::GithubApi {
+                        repo: repo.as_slug(),
+                        url: url.to_string(),
+                        status_code: *status_code,
+                        message: message.clone(),
+                    }),
+                };
+            }
+        }
+
+        match self.inner.get_text(repo, url) {
+            Ok(body) => {
+                self.text_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(url.clone(), Ok(body.clone()));
+                Ok(body)
+            }
+            Err(Error::GithubApi {
+                status_code,
+                message,
+                ..
+            }) => {
+                self.text_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(url.clone(), Err((status_code, message.clone())));
+                Err(Error::GithubApi {
+                    repo: repo.as_slug(),
+                    url: url.to_string(),
+                    status_code,
+                    message,
+                })
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Delegates binary asset downloads directly to `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `compiler_id` - Compiler identifier reported in diagnostics.
+    /// * `url` - Validated HTTPS asset download URL.
+    /// * `dest_path` - Destination file path on disk.
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(())` when the download succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ReleaseDownloadFailed`] or [`Error::Io`] on failure.
+    fn download_to_path(
+        &self,
+        compiler_id: &CompilerId,
+        url: &DownloadUrl,
+        dest_path: &Path,
+    ) -> Result<()> {
+        self.inner.download_to_path(compiler_id, url, dest_path)
+    }
+}
+
 /// Deterministic in-memory [`ReleaseHttpClient`] writing downloaded payloads into a [`FileSystem`].
 #[derive(Debug)]
 pub struct MockReleaseHttpClient<'a> {
