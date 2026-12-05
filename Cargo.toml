@@ -6,7 +6,7 @@ rust-version = "1.95"
 description = "Cross-platform compiler benchmarking library and CLI supporting R, OCaml, COBOL, and custom compilers with Hyperfine and native statistical backends."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
-repository = "https://example.invalid/compiler-benchmarks"
+repository = "https://github.com/SamuelMarks/compiler-benchmarks"
 keywords = ["benchmark", "compiler", "hyperfine", "profiling", "cli"]
 categories = ["command-line-utilities", "development-tools::profiling"]
 

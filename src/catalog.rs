@@ -15,15 +15,17 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::io::FileSystem;
 use crate::model::{
     CompilerSpec, DiscoveredCompiler, ExecutionMode, PipelineTaxonomy, ProfileConfig,
     VersionProbeStrategy,
 };
-use crate::platform::PlatformInfo;
+use crate::platform::{OsKind, PlatformInfo};
 use crate::process::SystemProbe;
+use crate::toolchain::http::EnvLookup;
 use crate::toolchain::{
     CompanionLayout, CompilerSourceOrigin, MaintainedSourceSpec, ResolvedToolchain,
-    ResolverContext, resolve_maintained_toolchain,
+    ResolverContext, prepend_env_search_path, resolve_maintained_toolchain,
 };
 use crate::types::{
     BackendFamily, BinaryName, CommandArg, CompilerDisplayName, CompilerFrontend, CompilerId,
@@ -394,7 +396,12 @@ impl CompilerCatalog {
         ctx: &ResolverContext<'_>,
     ) -> CompilerProbeReport {
         let Some(maintained_src) = &spec.source else {
-            return Self::probe_single_system_path(spec, ctx.probe, ctx.platform);
+            return Self::probe_single_system_path_inner(
+                spec,
+                ctx.probe,
+                ctx.platform,
+                Some((ctx.fs, ctx.env)),
+            );
         };
 
         let resolved = match resolve_maintained_toolchain(
@@ -501,6 +508,28 @@ impl CompilerCatalog {
         probe: &dyn SystemProbe,
         platform: &PlatformInfo,
     ) -> CompilerProbeReport {
+        Self::probe_single_system_path_inner(spec, probe, platform, None)
+    }
+
+    /// Probes one [`CompilerSpec`] across `PATH` and standard OS directories, optionally resolving
+    /// relocated companion environment variables (such as MSYS2 `GnuCOBOL` `COB_CONFIG_DIR` on Windows).
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - Compiler specification to probe.
+    /// * `probe` - System executable and version probe implementation.
+    /// * `platform` - Target OS and architecture descriptor.
+    /// * `companion_io` - Optional `(FileSystem, EnvLookup)` used to inspect relocated config/runtime directories.
+    ///
+    /// # Returns
+    ///
+    /// Returns a [`CompilerProbeReport`] describing installation status.
+    fn probe_single_system_path_inner(
+        spec: &CompilerSpec,
+        probe: &dyn SystemProbe,
+        platform: &PlatformInfo,
+        companion_io: Option<(&dyn FileSystem, &dyn EnvLookup)>,
+    ) -> CompilerProbeReport {
         let extra_dirs = platform.standard_search_dirs(&spec.language);
         let mut last_reason = format!(
             "none of {:?} found on PATH or standard directories",
@@ -537,6 +566,10 @@ impl CompilerCatalog {
                     }
                 };
 
+            let extra_env = companion_io.map_or_else(BTreeMap::new, |(fs, env)| {
+                resolve_system_companion_env(spec, &exe_path, fs, env, platform)
+            });
+
             return CompilerProbeReport {
                 spec: spec.clone(),
                 outcome: ProbeOutcome::Installed {
@@ -546,7 +579,7 @@ impl CompilerCatalog {
                     version,
                     origin: Box::new(CompilerSourceOrigin::SystemPath),
                     extra_compile_args: Vec::new(),
-                    extra_env: Box::new(BTreeMap::new()),
+                    extra_env: Box::new(extra_env),
                 },
             };
         }
@@ -708,6 +741,86 @@ impl CompilerCatalog {
             | ExecutionMode::DirectInterpret { .. }
             | ExecutionMode::FrontendOnly { .. } => Ok(None),
         }
+    }
+}
+
+/// Resolves relocated companion environment variables (such as MSYS2 `GnuCOBOL` `COB_CONFIG_DIR`,
+/// `COB_COPY_DIR`, `COB_LIBRARY_PATH`, and `PATH`) for system-installed Windows compilers.
+///
+/// MSYS2's `mingw-w64-*-gnucobol` builds `cobc.exe` as a native `Win32` PE executable with POSIX
+/// prefixes (`/ucrt64/share/gnucobol/config`, `/clangarm64/share/gnucobol/config`) compiled into
+/// `defaults.h`. Injecting native `Win32` paths relative to `<prefix>/bin/cobc.exe` allows `cobc.exe`
+/// and its compiled `.exe` artifacts to run directly without an MSYS2 shell or `cobenv.cmd`.
+///
+/// # Arguments
+///
+/// * `spec` - Compiler specification being probed.
+/// * `executable` - Resolved compiler binary path on disk.
+/// * `fs` - Filesystem implementation inspecting `<prefix>/share/gnucobol/config/default.conf`.
+/// * `env` - Environment lookup honoring any caller-supplied `COB_*` overrides.
+/// * `platform` - Target platform descriptor.
+///
+/// # Returns
+///
+/// Returns companion environment variables to inject during compilation and execution.
+fn resolve_system_companion_env(
+    spec: &CompilerSpec,
+    executable: &Path,
+    fs: &dyn FileSystem,
+    env: &dyn EnvLookup,
+    platform: &PlatformInfo,
+) -> BTreeMap<EnvVarName, EnvVarValue> {
+    let mut extra_env = BTreeMap::new();
+    if platform.os != OsKind::Windows || spec.id.as_str() != "gnucobol" {
+        return extra_env;
+    }
+    let Some(exe_dir) = executable.parent() else {
+        return extra_env;
+    };
+    let Some(prefix) = exe_dir.parent() else {
+        return extra_env;
+    };
+    let config_dir = prefix.join("share").join("gnucobol").join("config");
+    if !fs.exists(&config_dir.join("default.conf")) {
+        return extra_env;
+    }
+
+    insert_env_if_unset(&mut extra_env, env, "COB_CONFIG_DIR", &config_dir);
+    let copy_dir = prefix.join("share").join("gnucobol").join("copy");
+    if fs.is_dir(&copy_dir) {
+        insert_env_if_unset(&mut extra_env, env, "COB_COPY_DIR", &copy_dir);
+    }
+    let lib_dir = prefix.join("lib").join("gnucobol");
+    if fs.is_dir(&lib_dir) {
+        insert_env_if_unset(&mut extra_env, env, "COB_LIBRARY_PATH", &lib_dir);
+    }
+    extra_env.insert(
+        EnvVarName::from_static("PATH"),
+        prepend_env_search_path(exe_dir, "PATH", env, platform),
+    );
+    extra_env
+}
+
+/// Inserts `key = dir` into `extra_env` when `key` is absent or blank in `env`.
+///
+/// # Arguments
+///
+/// * `extra_env` - Mutable companion environment map.
+/// * `env` - Host/mock environment lookup.
+/// * `key` - Static environment variable name (`"COB_CONFIG_DIR"`, etc.).
+/// * `dir` - Directory path value to inject when `key` is unset.
+fn insert_env_if_unset(
+    extra_env: &mut BTreeMap<EnvVarName, EnvVarValue>,
+    env: &dyn EnvLookup,
+    key: &'static str,
+    dir: &Path,
+) {
+    let already_set = env.get_env(key).is_some_and(|v| !v.trim().is_empty());
+    if !already_set {
+        extra_env.insert(
+            EnvVarName::from_static(key),
+            EnvVarValue::from_sanitized(dir.to_string_lossy()),
+        );
     }
 }
 

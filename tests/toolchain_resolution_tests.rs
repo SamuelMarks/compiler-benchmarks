@@ -2326,7 +2326,7 @@ fn tier2_github_filesystem_fault_injection_steps() -> Result<()> {
 
     let probe = MockSystemProbe::new();
     let env = MapEnvLookup::new();
-    for step in 0_usize..=8 {
+    for step in 0_usize..=10 {
         let step_fs = InMemoryFileSystem::new();
         let mut step_http = MockReleaseHttpClient::new(&step_fs);
         step_http.register_text(
@@ -3719,4 +3719,177 @@ fn check_latest_falls_back_on_transient_api_errors() -> Result<()> {
         ),
         "CheckLatest surfaces corrupt latest receipt error during API fallback",
     )
+}
+
+/// Tests `/releases/latest` 404 fallback to `/releases?per_page=10` (draft skip, prerelease hit, empty list, bad JSON, and 502).
+#[test]
+fn tier2_github_releases_list_fallback_for_tagged_prereleases() -> Result<()> {
+    let mac = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
+    let rook_id = CompilerId::try_new("rook")?;
+    let rook_bins = [BinaryName::try_new("rook")?];
+    let rook_src = maintained_spec(
+        "rook",
+        "SamuelMarks/rook",
+        CompanionLayout::StandaloneBinary,
+    )?;
+    let list_url = rook_src.github_repo.releases_list_api_url();
+    let rc_bin_url = DownloadUrl::try_new(
+        "https://github.com/SamuelMarks/rook/releases/download/v0.1.0-rc.1/rook-v0.1.0-rc.1-aarch64-apple-darwin.tar.gz",
+    )?;
+
+    let fs = InMemoryFileSystem::new();
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
+    let extractor = MockArchiveExtractor::new(&fs).with_file("pkg/bin/rook", b"rook_exe");
+
+    let mut http_502 = MockReleaseHttpClient::new(&fs);
+    http_502.register_text_error(list_url.clone(), Some(502), "bad gateway on releases list");
+    let base_req = GithubReleaseRequest {
+        compiler_id: &rook_id,
+        binaries: &rook_bins,
+        source: &rook_src,
+        cache_root: Path::new("/slot_cache"),
+        network_policy: NetworkPolicy::AllowNetwork,
+        cache_refresh: CacheRefreshPolicy::ForceRefresh,
+        checksum_policy: ChecksumPolicy::SkipChecksum,
+        fs: &fs,
+        probe: &probe,
+        env: &env,
+        http: &http_502,
+        extractor: &extractor,
+        platform: &mac,
+    };
+    check(
+        matches!(
+            resolve_github_latest_release(&base_req),
+            Err(Error::GithubApi {
+                status_code: Some(502),
+                ..
+            })
+        ),
+        "non-404 error on /releases?per_page=10 propagates",
+    )?;
+
+    let mut http_bad_json = MockReleaseHttpClient::new(&fs);
+    http_bad_json.register_text(list_url.clone(), "{not_an_array");
+    check(
+        matches!(
+            resolve_github_latest_release(&GithubReleaseRequest {
+                http: &http_bad_json,
+                ..base_req
+            }),
+            Err(Error::Json(_))
+        ),
+        "malformed JSON on /releases?per_page=10 returns Error::Json",
+    )?;
+
+    let mut http_drafts_only = MockReleaseHttpClient::new(&fs);
+    http_drafts_only.register_text(list_url.clone(), r#"[{"tag_name":"v0.1.0","draft":true}]"#);
+    check(
+        matches!(
+            resolve_github_latest_release(&GithubReleaseRequest {
+                http: &http_drafts_only,
+                ..base_req
+            }),
+            Err(Error::NoTaggedReleaseFound { .. })
+        ),
+        "draft-only /releases?per_page=10 returns NoTaggedReleaseFound",
+    )?;
+
+    let mut http_rc = MockReleaseHttpClient::new(&fs);
+    http_rc.register_text(
+        list_url,
+        r#"[{"tag_name":"v0.1.0-draft","draft":true},{"tag_name":"v0.1.0-rc.1","prerelease":true,"draft":false,"assets":[{"name":"rook-v0.1.0-rc.1-aarch64-apple-darwin.tar.gz","browser_download_url":"https://github.com/SamuelMarks/rook/releases/download/v0.1.0-rc.1/rook-v0.1.0-rc.1-aarch64-apple-darwin.tar.gz"}]}]"#,
+    );
+    http_rc.register_binary(rc_bin_url, b"rc_tar".to_vec());
+    let resolved_rc = resolve_github_latest_release(&GithubReleaseRequest {
+        http: &http_rc,
+        ..base_req
+    })?;
+    check(
+        resolved_rc.origin.summary_label() == "github-release (SamuelMarks/rook@v0.1.0-rc.1)",
+        "404 on /releases/latest falls back to newest non-draft tagged release",
+    )
+}
+
+/// Tests shared `.cbench-archive.json` slot extraction reuse and invalidation across sibling compiler pipelines.
+#[test]
+fn tier2_github_shared_archive_slot_reuse_and_invalidation() -> Result<()> {
+    let mac = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
+    let rook_id = CompilerId::try_new("rook")?;
+    let rook_jit_id = CompilerId::try_new("rook-jit")?;
+    let rook_bins = [BinaryName::try_new("rook")?];
+    let fs = InMemoryFileSystem::new();
+    let probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
+    let edg_src = MaintainedSourceSpec::new(
+        SiblingDirName::try_new("edgcpp-compiler-multibackend")?,
+        GithubRepoSlug::try_new("SamuelMarks/edgcpp-compiler")?,
+        CompanionLayout::StandaloneBinary,
+    )
+    .with_asset_prefixes(vec![ReleaseAssetPrefix::try_new("edgcpp+llvm")?]);
+    let mut edg_http = MockReleaseHttpClient::new(&fs);
+    edg_http.register_text(
+        edg_src.github_repo.latest_release_api_url(),
+        r#"{"tag_name":"v7.0.2","assets":[{"name":"edgcpp+llvm-v7.0.2-macos-aarch64.tar.gz","browser_download_url":"https://github.com/SamuelMarks/edgcpp-compiler/releases/download/v7.0.2/edgcpp+llvm-v7.0.2-macos-aarch64.tar.gz"}]}"#,
+    );
+    edg_http.register_binary(
+        DownloadUrl::try_new(
+            "https://github.com/SamuelMarks/edgcpp-compiler/releases/download/v7.0.2/edgcpp+llvm-v7.0.2-macos-aarch64.tar.gz",
+        )?,
+        b"edg_tar".to_vec(),
+    );
+    let edg_ext = MockArchiveExtractor::new(&fs).with_file("pkg/bin/rook", b"edg_exe");
+    let base_req = GithubReleaseRequest {
+        compiler_id: &rook_id,
+        binaries: &rook_bins,
+        source: &edg_src,
+        cache_root: Path::new("/slot_cache"),
+        network_policy: NetworkPolicy::AllowNetwork,
+        cache_refresh: CacheRefreshPolicy::ForceRefresh,
+        checksum_policy: ChecksumPolicy::SkipChecksum,
+        fs: &fs,
+        probe: &probe,
+        env: &env,
+        http: &edg_http,
+        extractor: &edg_ext,
+        platform: &mac,
+    };
+    let first_edg = resolve_github_latest_release(&base_req)?;
+    let reqs_after_first = edg_http.request_count();
+    let second_edg = resolve_github_latest_release(&GithubReleaseRequest {
+        compiler_id: &rook_jit_id,
+        ..base_req
+    })?;
+    check(
+        first_edg.executable == second_edg.executable
+            && edg_http.request_count() == reqs_after_first + 1,
+        "second pipeline reuses .cbench-archive.json without re-downloading archive",
+    )?;
+
+    let archive_rec_path = Path::new(
+        "/slot_cache/toolchains/SamuelMarks-edgcpp-compiler/v7.0.2/edgcpp+llvm-aarch64-apple-darwin/.cbench-archive.json",
+    );
+    for (idx, bad_archive_json) in [
+        "{corrupt".to_string(),
+        r#"{"schema_version":99,"asset_name":"edgcpp+llvm-v7.0.2-macos-aarch64.tar.gz","target_triple":"aarch64-apple-darwin","sha256":null,"install_root":"/slot_cache"}"#.to_string(),
+        r#"{"schema_version":1,"asset_name":"other.tar.gz","target_triple":"aarch64-apple-darwin","sha256":null,"install_root":"/slot_cache"}"#.to_string(),
+        r#"{"schema_version":1,"asset_name":"edgcpp+llvm-v7.0.2-macos-aarch64.tar.gz","target_triple":"x86_64-unknown-linux-gnu","sha256":null,"install_root":"/slot_cache"}"#.to_string(),
+        r#"{"schema_version":1,"asset_name":"edgcpp+llvm-v7.0.2-macos-aarch64.tar.gz","target_triple":"aarch64-apple-darwin","sha256":null,"install_root":"/nonexistent_dir"}"#.to_string(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs.write_bytes(archive_rec_path, bad_archive_json.as_bytes())?;
+        let dyn_id = CompilerId::try_new(format!("edg-alt-{idx}"))?;
+        let reinstalled = resolve_github_latest_release(&GithubReleaseRequest {
+            compiler_id: &dyn_id,
+            ..base_req
+        })?;
+        check(
+            reinstalled.executable == first_edg.executable,
+            "invalid .cbench-archive.json triggers clean archive re-extraction",
+        )?;
+    }
+    Ok(())
 }

@@ -65,7 +65,7 @@ jobs:
       - name: Smoke-test Tier-2 GitHub Release binary probe (zero source compilation)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: cargo run --target ${{ matrix.target }} -- compilers --format json
+        run: cargo run --target ${{ matrix.target }} -- compilers --resolution github-release-only --refresh-releases --format json
 
   coverage:
     name: 100% Function, Line, Region & Branch Coverage

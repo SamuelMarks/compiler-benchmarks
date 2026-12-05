@@ -30,6 +30,24 @@ pub const CACHE_RECEIPT_SCHEMA_VERSION: u32 = 1;
 /// Filename of the per-tag installation receipt inside a cached release directory.
 const RECEIPT_FILENAME: &str = ".cbench-toolchain.json";
 
+/// Filename of the shared per-slot archive extraction receipt inside `<tag>/<slot>/`.
+const ARCHIVE_RECEIPT_FILENAME: &str = ".cbench-archive.json";
+
+/// Shared receipt recording that a release archive was verified and unpacked into a cache slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ArchiveSlotReceipt {
+    /// Receipt format version (`1`).
+    schema_version: u32,
+    /// Archive asset filename unpacked into this cache slot.
+    asset_name: ReleaseAssetName,
+    /// Target Rust triple (`aarch64-apple-darwin`, `x86_64-pc-windows-msvc`, etc.).
+    target_triple: String,
+    /// Verified SHA-256 digest when published on the release.
+    sha256: Option<Sha256Digest>,
+    /// Unpacked toolchain root directory (`<pkg>` wrapper or direct install slot).
+    install_root: PathBuf,
+}
+
 /// Stability tier of a published GitHub Release (`prerelease == false` vs `prerelease == true`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,6 +96,9 @@ pub struct ToolchainCacheReceipt {
 struct GithubReleaseDto {
     /// Published Git tag name (e.g., `"v0.1.0"`).
     tag_name: ReleaseTag,
+    /// Raw GitHub REST API `draft` boolean (`true` for unpublished draft releases).
+    #[serde(default)]
+    draft: bool,
     /// Raw GitHub REST API `prerelease` boolean converted immediately into [`ReleaseStability`].
     #[serde(default)]
     prerelease: bool,
@@ -363,7 +384,8 @@ fn compute_cache_slot_names(
     )
 }
 
-/// Queries `/repos/<owner>/<repo>/releases/latest`, mapping HTTP 404 to [`Error::NoTaggedReleaseFound`].
+/// Queries `/repos/<owner>/<repo>/releases/latest` and falls back on HTTP 404 to
+/// `/repos/<owner>/<repo>/releases?per_page=10` so tagged pre-releases are also discovered.
 ///
 /// # Arguments
 ///
@@ -373,7 +395,7 @@ fn compute_cache_slot_names(
 ///
 /// # Returns
 ///
-/// Returns parsed [`GithubReleaseDto`].
+/// Returns parsed [`GithubReleaseDto`] for the latest non-draft tagged release.
 ///
 /// # Errors
 ///
@@ -384,7 +406,38 @@ fn fetch_latest_release_metadata(
     http: &dyn ReleaseHttpClient,
 ) -> Result<GithubReleaseDto> {
     let api_url = repo.latest_release_api_url();
-    let raw_json = match http.get_text(repo, &api_url) {
+    match http.get_text(repo, &api_url) {
+        Ok(raw_json) => serde_json::from_str(&raw_json).map_err(Error::from),
+        Err(Error::GithubApi {
+            status_code: Some(404),
+            ..
+        }) => fetch_latest_tagged_from_releases_list(compiler_id, repo, http),
+        Err(other) => Err(other),
+    }
+}
+
+/// Queries `/repos/<owner>/<repo>/releases?per_page=10` and selects the newest non-draft tagged release.
+///
+/// # Arguments
+///
+/// * `compiler_id` - Compiler identifier reported when no non-draft release exists.
+/// * `repo` - Target [`GithubRepoSlug`].
+/// * `http` - HTTPS client implementation.
+///
+/// # Returns
+///
+/// Returns the first non-draft [`GithubReleaseDto`].
+///
+/// # Errors
+///
+/// Returns [`Error::NoTaggedReleaseFound`], [`Error::GithubApi`], or [`Error::Json`].
+fn fetch_latest_tagged_from_releases_list(
+    compiler_id: &CompilerId,
+    repo: &GithubRepoSlug,
+    http: &dyn ReleaseHttpClient,
+) -> Result<GithubReleaseDto> {
+    let list_url = repo.releases_list_api_url();
+    let raw_list = match http.get_text(repo, &list_url) {
         Ok(body) => body,
         Err(Error::GithubApi {
             status_code: Some(404),
@@ -397,10 +450,117 @@ fn fetch_latest_release_metadata(
         }
         Err(other) => return Err(other),
     };
-    serde_json::from_str(&raw_json).map_err(Error::from)
+    let releases: Vec<GithubReleaseDto> = serde_json::from_str(&raw_list)?;
+    releases
+        .into_iter()
+        .find(|rel| !rel.draft)
+        .ok_or_else(|| Error::NoTaggedReleaseFound {
+            compiler_id: compiler_id.to_string(),
+            repo: repo.as_slug(),
+        })
 }
 
-/// Downloads, SHA-256-verifies, unpacks, validates, and records a release binary archive.
+/// Attempts to reuse an already-verified archive unpacked in `tag_slot_dir` across sibling compiler IDs.
+///
+/// # Arguments
+///
+/// * `tag_slot_dir` - Per-tag slot extraction directory.
+/// * `expected_asset` - Expected archive asset filename.
+/// * `target_triple` - Expected host Rust target triple.
+/// * `fs` - Filesystem implementation.
+///
+/// # Returns
+///
+/// Returns `Some((install_root, sha256))` when `.cbench-archive.json` matches and `install_root` exists.
+fn try_load_valid_archive_slot(
+    tag_slot_dir: &Path,
+    expected_asset: &ReleaseAssetName,
+    target_triple: &str,
+    fs: &dyn FileSystem,
+) -> Option<(PathBuf, Option<Sha256Digest>)> {
+    let raw = fs
+        .read_to_string(&tag_slot_dir.join(ARCHIVE_RECEIPT_FILENAME))
+        .ok()?;
+    let receipt: ArchiveSlotReceipt = serde_json::from_str(&raw).ok()?;
+    let valid = receipt.schema_version == CACHE_RECEIPT_SCHEMA_VERSION
+        && &receipt.asset_name == expected_asset
+        && receipt.target_triple == target_triple
+        && fs.is_dir(&receipt.install_root);
+    valid.then_some((receipt.install_root, receipt.sha256))
+}
+
+/// Obtains `(install_root, verified_sha, diag_archive_path)` by reusing a shared slot extraction or downloading fresh.
+///
+/// # Arguments
+///
+/// * `req` - Resolution request and injected dependencies.
+/// * `release` - Parsed GitHub Release metadata.
+/// * `selected` - Selected `(asset_dto, archive_format)` pair.
+/// * `target_triple` - Host Rust target triple.
+/// * `slot_and_receipt` - Destination `(tag_slot_dir, receipt_filename)` pair.
+///
+/// # Returns
+///
+/// Returns `(install_root, verified_sha, diagnostic_archive_path)`.
+///
+/// # Errors
+///
+/// Returns download, checksum, extraction, or I/O errors on failure.
+fn obtain_unpacked_slot(
+    req: &GithubReleaseRequest<'_>,
+    release: &GithubReleaseDto,
+    selected: (&GithubAssetDto, ArchiveFormat),
+    target_triple: &str,
+    slot_and_receipt: (&Path, &str),
+) -> Result<(PathBuf, Option<Sha256Digest>, PathBuf)> {
+    let (tag_slot_dir, receipt_filename) = slot_and_receipt;
+    let (selected_asset, archive_format) = selected;
+    let selected_name = &selected_asset.name;
+    let has_stale_compiler_receipt = req.fs.exists(&tag_slot_dir.join(receipt_filename));
+
+    if !has_stale_compiler_receipt
+        && let Some((install_root, verified_sha)) =
+            try_load_valid_archive_slot(tag_slot_dir, selected_name, target_triple, req.fs)
+    {
+        return Ok((
+            install_root,
+            verified_sha,
+            tag_slot_dir.join(selected_name.as_str()),
+        ));
+    }
+
+    let staging = req.fs.create_temp_dir()?;
+    let staged_archive = staging.path().join(selected_name.as_str());
+    req.http.download_to_path(
+        req.compiler_id,
+        &selected_asset.browser_download_url,
+        &staged_archive,
+    )?;
+    let verified_sha = verify_release_checksum(req, release, selected_name, &staged_archive)?;
+
+    req.fs.create_dir_all(tag_slot_dir)?;
+    req.extractor
+        .extract(&staged_archive, archive_format, tag_slot_dir, req.platform)?;
+    let install_root = locate_unpacked_root(tag_slot_dir, req.fs)?;
+
+    let slot_receipt = ArchiveSlotReceipt {
+        schema_version: CACHE_RECEIPT_SCHEMA_VERSION,
+        asset_name: selected_name.clone(),
+        target_triple: target_triple.to_string(),
+        sha256: verified_sha.clone(),
+        install_root: install_root.clone(),
+    };
+    serde_json::to_vec_pretty(&slot_receipt)
+        .map_err(Error::from)
+        .and_then(|slot_bytes| {
+            req.fs
+                .write_bytes(&tag_slot_dir.join(ARCHIVE_RECEIPT_FILENAME), &slot_bytes)
+        })?;
+
+    Ok((install_root, verified_sha, staged_archive))
+}
+
+/// Downloads (or reuses shared slot), validates companion artifacts, and records `.cbench-toolchain.json`.
 ///
 /// # Arguments
 ///
@@ -429,26 +589,14 @@ fn download_verify_and_install(
     latest_ptr_path: &Path,
 ) -> Result<ResolvedToolchain> {
     let (tag_slot_dir, receipt_filename) = slot_and_receipt;
-    let (selected_asset, archive_format) = selected;
-    let selected_name = &selected_asset.name;
-    let archive_url = &selected_asset.browser_download_url;
+    let selected_name = &selected.0.name;
+    let (install_root, verified_sha, diag_archive) =
+        obtain_unpacked_slot(req, release, selected, target_triple, slot_and_receipt)?;
 
-    let staging = req.fs.create_temp_dir()?;
-    let staged_archive = staging.path().join(selected_name.as_str());
-    req.http
-        .download_to_path(req.compiler_id, archive_url, &staged_archive)?;
-
-    let verified_sha = verify_release_checksum(req, release, selected_name, &staged_archive)?;
-
-    req.fs.create_dir_all(tag_slot_dir)?;
-    req.extractor
-        .extract(&staged_archive, archive_format, tag_slot_dir, req.platform)?;
-
-    let install_root = locate_unpacked_root(tag_slot_dir, req.fs)?;
     let (executable_path, executable_rel_path) =
         locate_extracted_binary(&install_root, req.binaries, req.fs, req.platform).ok_or_else(
             || Error::ArchiveExtraction {
-                archive_path: staged_archive.clone(),
+                archive_path: diag_archive.clone(),
                 reason: format!(
                     "extracted release archive did not contain any of {:?}",
                     req.binaries
@@ -464,7 +612,7 @@ fn download_verify_and_install(
         req.companion_context(),
     )
     .map_err(|reason| Error::ArchiveExtraction {
-        archive_path: staged_archive,
+        archive_path: diag_archive,
         reason,
     })?;
 

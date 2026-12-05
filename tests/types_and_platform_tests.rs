@@ -400,6 +400,11 @@ fn github_sha256_and_resolution_types_and_policies() -> Result<()> {
             == "https://api.github.com/repos/SamuelMarks/rook/releases/latest",
         "api url",
     )?;
+    check(
+        slug.releases_list_api_url().as_str()
+            == "https://api.github.com/repos/SamuelMarks/rook/releases?per_page=10",
+        "releases list api url",
+    )?;
     check(slug.cache_dir_key() == "SamuelMarks-rook", "cache key")?;
     check(slug.to_string() == "SamuelMarks/rook", "slug display")?;
     let slug_back: GithubRepoSlug = serde_json::from_str(&serde_json::to_string(&slug)?)?;

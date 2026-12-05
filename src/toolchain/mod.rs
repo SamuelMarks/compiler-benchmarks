@@ -718,7 +718,7 @@ pub fn resolve_companion_artifacts(
     match layout {
         CompanionLayout::StandaloneBinary => Ok((Vec::new(), BTreeMap::new())),
         CompanionLayout::CoblangRuntimeLib => {
-            resolve_coblang_runtime(compiler_id, executable, install_root, ctx.fs, ctx.platform)
+            resolve_coblang_runtime(compiler_id, executable, install_root, ctx)
         }
         CompanionLayout::OlangToolchainTree => {
             verify_olang_tree(compiler_id, executable, install_root, ctx.fs)
@@ -1075,6 +1075,38 @@ pub(crate) fn parse_preprocessor_sys_includes(
     flags
 }
 
+/// Prepends `dir` ahead of any non-empty existing `var_name` value in `env` using `platform.path_list_separator()`.
+///
+/// # Arguments
+///
+/// * `dir` - Directory path to prepend at the front of the search list.
+/// * `var_name` - Environment variable key (e.g., `"PATH"`, `"DYLD_LIBRARY_PATH"`, `"LD_LIBRARY_PATH"`).
+/// * `env` - Environment lookup implementation.
+/// * `platform` - Target platform governing `";"` vs `":"` delimiters.
+///
+/// # Returns
+///
+/// Returns the combined [`EnvVarValue`].
+pub(crate) fn prepend_env_search_path(
+    dir: &Path,
+    var_name: &str,
+    env: &dyn EnvLookup,
+    platform: &PlatformInfo,
+) -> EnvVarValue {
+    let dir_str = dir.to_string_lossy();
+    match env
+        .get_env(var_name)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        Some(existing) => EnvVarValue::from_sanitized(format!(
+            "{dir_str}{}{existing}",
+            platform.path_list_separator()
+        )),
+        None => EnvVarValue::from_sanitized(dir_str),
+    }
+}
+
 /// Locates `libcoblang_rt.*` / `coblang_rt.*` and produces `-L` linker flags plus runtime search env vars.
 ///
 /// # Arguments
@@ -1082,8 +1114,7 @@ pub(crate) fn parse_preprocessor_sys_includes(
 /// * `compiler_id` - Compiler identifier for diagnostics.
 /// * `executable` - Resolved `coblang` executable path.
 /// * `install_root` - Sibling repo or unpacked release root.
-/// * `fs` - Filesystem implementation.
-/// * `platform` - Target platform descriptor.
+/// * `ctx` - Bundled filesystem, probe, environment, and platform references.
 ///
 /// # Returns
 ///
@@ -1096,8 +1127,7 @@ fn resolve_coblang_runtime(
     compiler_id: &CompilerId,
     executable: &Path,
     install_root: &Path,
-    fs: &dyn FileSystem,
-    platform: &PlatformInfo,
+    ctx: CompanionCheckContext<'_>,
 ) -> Result<(Vec<CommandArg>, BTreeMap<EnvVarName, EnvVarValue>), String> {
     let mut candidate_dirs = Vec::with_capacity(2);
     if let Some(exe_dir) = executable.parent() {
@@ -1106,9 +1136,9 @@ fn resolve_coblang_runtime(
     candidate_dirs.push(install_root.join("lib"));
 
     let found_dir = candidate_dirs.into_iter().find(|dir| {
-        platform.shared_library_extensions().iter().any(|ext| {
-            fs.exists(&dir.join(format!("libcoblang_rt.{ext}")))
-                || fs.exists(&dir.join(format!("coblang_rt.{ext}")))
+        ctx.platform.shared_library_extensions().iter().any(|ext| {
+            ctx.fs.exists(&dir.join(format!("libcoblang_rt.{ext}")))
+                || ctx.fs.exists(&dir.join(format!("coblang_rt.{ext}")))
         })
     });
 
@@ -1124,15 +1154,14 @@ fn resolve_coblang_runtime(
         CommandArg::from_static("-L"),
         CommandArg::from_sanitized(&rt_dir_str),
     ];
+    let dyn_lib_key = ctx.platform.dynamic_library_env_var();
+    let search_path = prepend_env_search_path(&rt_dir, dyn_lib_key.as_str(), ctx.env, ctx.platform);
     let mut extra_env = BTreeMap::new();
     extra_env.insert(
         EnvVarName::from_static("COB_LIBRARY_PATH"),
         EnvVarValue::from_sanitized(&rt_dir_str),
     );
-    extra_env.insert(
-        platform.dynamic_library_env_var(),
-        EnvVarValue::from_sanitized(&rt_dir_str),
-    );
+    extra_env.insert(dyn_lib_key, search_path);
     Ok((extra_args, extra_env))
 }
 

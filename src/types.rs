@@ -2455,6 +2455,19 @@ impl GithubRepoSlug {
         ))
     }
 
+    /// Returns the GitHub REST API endpoint URL listing recent tagged releases (including pre-releases).
+    ///
+    /// # Returns
+    ///
+    /// Returns a validated [`DownloadUrl`] pointing to `/repos/<owner>/<repo>/releases?per_page=10`.
+    #[must_use]
+    pub fn releases_list_api_url(&self) -> DownloadUrl {
+        DownloadUrl(format!(
+            "https://api.github.com/repos/{}/{}/releases?per_page=10",
+            self.owner, self.repo
+        ))
+    }
+
     /// Returns a filesystem-safe directory key (`"<owner>-<repo>"`) for local release caching.
     ///
     /// # Returns
