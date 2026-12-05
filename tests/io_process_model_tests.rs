@@ -13,7 +13,7 @@ use compiler_benchmarks::model::{
 use compiler_benchmarks::platform::PlatformInfo;
 use compiler_benchmarks::process::{
     CommandOutput, CommandSpec, MockProcessRunner, MockSystemProbe, OsProcessRunner, OsSystemProbe,
-    ProcessRunner, SystemProbe, TimedRunSample,
+    ProcessRunner, SystemProbe, TimedRunSample, probe_version_with_runner,
 };
 use compiler_benchmarks::types::{
     BackendFamily, BinaryName, ByteSize, CommandArg, CompilerDisplayName, CompilerFrontend,
@@ -1428,6 +1428,79 @@ fn verify_transpiled_template_errors(
                 )
                 .is_err(),
             "TranspiledAheadOfTime bad stage1/stage2 template propagates error",
+        )?;
+    }
+    Ok(())
+}
+
+/// Tests [`probe_version_with_runner`] across normal exits, signal crashes, and OS dynamic-linker errors.
+#[test]
+fn probe_version_with_runner_rejects_signals_and_dynamic_loader_failures() -> Result<()> {
+    let runner = MockProcessRunner::new();
+    let exe = Path::new("/opt/cbench/bin/olang");
+    let args = [CommandArg::try_new("--version")?];
+
+    runner.push_captured(Err(Error::ConfigValidation {
+        message: "spawn failed".to_string(),
+    }));
+    check(
+        probe_version_with_runner(&runner, exe, &args).is_err(),
+        "runner spawn error propagated",
+    )?;
+
+    runner.push_captured(Ok(CommandOutput {
+        exit_code: Some(ExitStatusCode::SUCCESS),
+        stdout: "olang 0.0.1".to_string(),
+        stderr: "note".to_string(),
+    }));
+    check(
+        probe_version_with_runner(&runner, exe, &args)? == "olang 0.0.1\nnote",
+        "non-empty stdout combined with stderr",
+    )?;
+
+    runner.push_captured(Ok(CommandOutput {
+        exit_code: Some(ExitStatusCode::new(1)),
+        stdout: "   ".to_string(),
+        stderr: "Usage: rook <file.R>".to_string(),
+    }));
+    check(
+        probe_version_with_runner(&runner, exe, &args)? == "Usage: rook <file.R>",
+        "normal non-zero exit returns stderr for provenance fallback inspection",
+    )?;
+
+    runner.push_captured(Ok(CommandOutput {
+        exit_code: None,
+        stdout: String::new(),
+        stderr: "dyld[14723]: Library not loaded: /opt/homebrew/opt/z3/lib/libz3.5.4.dylib"
+            .to_string(),
+    }));
+    check(
+        probe_version_with_runner(&runner, exe, &args).is_err(),
+        "signal-terminated probe (exit_code None) rejected",
+    )?;
+
+    for (code, stderr_msg, label) in [
+        (-1_073_741_515, "", "Windows STATUS_DLL_NOT_FOUND"),
+        (-1_073_741_511, "", "Windows STATUS_ENTRYPOINT_NOT_FOUND"),
+        (
+            127,
+            "dyld[99]: Library not loaded: /opt/homebrew/opt/zstd/lib/libzstd.1.dylib",
+            "macOS dyld Library not loaded",
+        ),
+        (
+            127,
+            "cpfe: error while loading shared libraries: libgccjit.so.0: cannot open shared object file",
+            "Linux ld.so missing shared library",
+        ),
+    ] {
+        runner.push_captured(Ok(CommandOutput {
+            exit_code: Some(ExitStatusCode::new(code)),
+            stdout: String::new(),
+            stderr: stderr_msg.to_string(),
+        }));
+        check(
+            probe_version_with_runner(&runner, exe, &args).is_err(),
+            label,
         )?;
     }
     Ok(())

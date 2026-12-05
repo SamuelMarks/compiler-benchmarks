@@ -618,17 +618,56 @@ pub fn select_flavored_release_archive_asset_by<'a, T, F>(
 where
     F: Fn(&T) -> &ReleaseAssetName,
 {
+    select_all_flavored_release_archive_assets_by(
+        items,
+        name_of,
+        platform_tokens,
+        preferred_prefixes,
+        preferred_formats,
+    )
+    .into_iter()
+    .next()
+}
+
+/// Selects all matching pre-built binary archives in `(preferred_prefixes, preferred_formats)` order.
+///
+/// Enables callers to fall back to secondary flavors when a primary flavor's runtime dependencies
+/// or companion artifacts are unavailable on the host.
+///
+/// # Arguments
+///
+/// * `items` - Slice of release asset records.
+/// * `name_of` - Projection returning the [`ReleaseAssetName`] for each item.
+/// * `platform_tokens` - Lowercase target triple or `<os>-<arch>` substrings accepted for the host.
+/// * `preferred_prefixes` - Optional ordered flavor prefixes (`<prefix>-...`); empty accepts any prefix.
+/// * `preferred_formats` - Ordered archive format preferences for the target OS.
+///
+/// # Returns
+///
+/// Returns ordered `(&T, ArchiveFormat)` candidates matching the host platform and flavor rules.
+pub fn select_all_flavored_release_archive_assets_by<'a, T, F>(
+    items: &'a [T],
+    name_of: F,
+    platform_tokens: &[String],
+    preferred_prefixes: &[ReleaseAssetPrefix],
+    preferred_formats: &[ArchiveFormat],
+) -> Vec<(&'a T, ArchiveFormat)>
+where
+    F: Fn(&T) -> &ReleaseAssetName,
+{
     let names: Vec<&ReleaseAssetName> = items.iter().map(name_of).collect();
-    find_matching_asset_index(
+    find_matching_asset_indices(
         &names,
         platform_tokens,
         preferred_prefixes,
         preferred_formats,
     )
-    .and_then(|(idx, fmt)| items.get(idx).map(|item| (item, fmt)))
+    .into_iter()
+    .filter_map(|(idx, fmt)| items.get(idx).map(|item| (item, fmt)))
+    .collect()
 }
 
-/// Locates the index and archive format of the best matching release asset in `names`.
+/// Locates the ordered indices and archive formats of all matching release assets in `names`.
 ///
 /// # Arguments
 ///
@@ -639,13 +678,13 @@ where
 ///
 /// # Returns
 ///
-/// Returns `Some((index, ArchiveFormat))` for the best matching binary archive, or `None` if none match.
-fn find_matching_asset_index(
+/// Returns ordered `(index, ArchiveFormat)` pairs for all matching binary archives.
+fn find_matching_asset_indices(
     names: &[&ReleaseAssetName],
     platform_tokens: &[String],
     preferred_prefixes: &[ReleaseAssetPrefix],
     preferred_formats: &[ArchiveFormat],
-) -> Option<(usize, ArchiveFormat)> {
+) -> Vec<(usize, ArchiveFormat)> {
     let prefix_filters: Vec<Option<String>> = if preferred_prefixes.is_empty() {
         vec![None]
     } else {
@@ -655,6 +694,7 @@ fn find_matching_asset_index(
             .collect()
     };
 
+    let mut matches = Vec::new();
     for prefix_dash in &prefix_filters {
         for wanted_fmt in preferred_formats {
             for (idx, asset_name) in names.iter().enumerate() {
@@ -664,12 +704,12 @@ fn find_matching_asset_index(
                     platform_tokens,
                     *wanted_fmt,
                 ) {
-                    return Some((idx, *wanted_fmt));
+                    matches.push((idx, *wanted_fmt));
                 }
             }
         }
     }
-    None
+    matches
 }
 
 /// Evaluates whether a single `asset_name` satisfies flavor prefix, platform token, and binary archive rules.

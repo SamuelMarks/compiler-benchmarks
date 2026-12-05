@@ -80,8 +80,8 @@ pub use crate::model::{
     StdoutMatcher, VersionProbeStrategy, parse_edg_timing_stderr,
 };
 pub use crate::platform::{
-    ArchKind, OsKind, PlatformInfo, select_flavored_release_archive_asset_by,
-    select_release_archive_asset,
+    ArchKind, OsKind, PlatformInfo, select_all_flavored_release_archive_assets_by,
+    select_flavored_release_archive_asset_by, select_release_archive_asset,
 };
 pub use crate::report::release::{
     InventorySummaryDocument, InventorySummaryEntry, MultiPlatformBenchmarkReport,

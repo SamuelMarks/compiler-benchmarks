@@ -52,7 +52,7 @@ pub enum CompanionLayout {
     EdgGccBackend,
     /// Requires `cpfe --dump_configuration` to advertise `#define BACK_END_IS_C_GEN_BE 1`.
     EdgCBackend,
-    /// Resolves `cpfe-cp` (`cp_gen_be`) and injects discovered host C++ `--sys_include <dir>` search paths.
+    /// Requires `cpfe-cp --dump_configuration` (`#define BACK_END_IS_CP_GEN_BE 1`) and injects host C++ `--sys_include <dir>` search paths.
     EdgCpBackend,
 }
 
@@ -749,10 +749,18 @@ pub fn resolve_companion_artifacts(
             )?;
             resolve_edg_gcc_companion(compiler_id, executable, install_root, ctx)
         }
-        CompanionLayout::EdgCpBackend => Ok((
-            discover_edg_cp_sys_includes(compiler_id, executable, install_root, ctx),
-            BTreeMap::new(),
-        )),
+        CompanionLayout::EdgCpBackend => {
+            verify_edg_dump_macro(
+                compiler_id,
+                executable,
+                "#define BACK_END_IS_CP_GEN_BE 1",
+                ctx.probe,
+            )?;
+            Ok((
+                discover_edg_cp_sys_includes(compiler_id, executable, install_root, ctx),
+                BTreeMap::new(),
+            ))
+        }
     }
 }
 

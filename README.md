@@ -2,6 +2,8 @@
 
 ![test coverage](https://img.shields.io/badge/test%20coverage-100%25-brightgreen)
 ![doc coverage](https://img.shields.io/badge/doc%20coverage-100%25-brightgreen)
+[![CI](https://github.com/SamuelMarks/compiler-benchmarks/actions/workflows/ci.yml/badge.svg)](https://github.com/SamuelMarks/compiler-benchmarks/actions/workflows/ci.yml)
+[![Benchmarks & Release](https://github.com/SamuelMarks/compiler-benchmarks/actions/workflows/benchmarks-release.yml/badge.svg)](https://github.com/SamuelMarks/compiler-benchmarks/actions/workflows/benchmarks-release.yml)
 
 **`compiler-benchmarks`** is a cross-platform compiler benchmarking Rust library (`compiler_benchmarks`) and command-line tool (`cbench`) engineered for rigorous, apples-to-apples evaluation of **R**, **OCaml**, **COBOL**, **C**, **C++** `(Frontend × Backend)` pipelines, and arbitrary user-defined compilers across shared multi-language test suites.
 

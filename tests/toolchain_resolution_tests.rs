@@ -2944,6 +2944,32 @@ fn edg_gcc_companion_eh_runtime_and_libgccjit_discovery() -> Result<()> {
     )
 }
 
+/// Tests that `CompanionLayout::EdgCpBackend` rejects `cpfe-cp` binaries lacking `BACK_END_IS_CP_GEN_BE`.
+#[test]
+fn edg_cp_backend_rejects_broken_dump_configuration() -> Result<()> {
+    let cid = CompilerId::try_new("edgxx-cp-clangxx")?;
+    let mac_arm = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
+    let fs = InMemoryFileSystem::new();
+    let env = MapEnvLookup::new();
+    let empty_probe = MockSystemProbe::new();
+    check(
+        resolve_companion_artifacts(
+            &cid,
+            CompanionLayout::EdgCpBackend,
+            Path::new("/sib/edg/build-rel/bin/cpfe-cp"),
+            Path::new("/sib/edg"),
+            CompanionCheckContext {
+                fs: &fs,
+                probe: &empty_probe,
+                env: &env,
+                platform: &mac_arm,
+            },
+        )
+        .is_err(),
+        "EdgCpBackend rejects broken or non-CP_GEN_BE cpfe-cp executable",
+    )
+}
+
 /// Tests `CompanionLayout::EdgCpBackend` (`discover_edg_cp_sys_includes` and `parse_preprocessor_sys_includes`)
 /// across macOS (`aarch64` & `x86_64`), Windows, Linux, `host_stl_predef.h`, and framework filtering.
 #[test]
@@ -2956,9 +2982,17 @@ fn edg_cp_backend_sys_include_discovery_across_all_platforms() -> Result<()> {
 
     let fs = InMemoryFileSystem::new();
     let env = MapEnvLookup::new();
-    let empty_probe = MockSystemProbe::new();
+    let mut empty_probe = MockSystemProbe::new();
     let cp_exe = PathBuf::from("/sib/edg/build-rel/bin/cpfe-cp");
     let root_dir = Path::new("/sib/edg");
+    let dump_args = vec![CommandArg::try_new("--dump_configuration")?];
+    for registered_cp in [PathBuf::new(), PathBuf::from("/cpfe-cp"), cp_exe.clone()] {
+        empty_probe.register_probe_with_args(
+            registered_cp,
+            dump_args.clone(),
+            Ok("#define BACK_END_IS_CP_GEN_BE 1\n".to_string()),
+        );
+    }
 
     // 1. No host C++ compiler on `probe`, exercising Mac (`clangxx` & `gxx`), Windows, and Linux
     let gxx_cid = CompilerId::try_new("edgxx-cp-gxx")?;
@@ -3003,6 +3037,11 @@ fn edg_cp_backend_sys_include_discovery_across_all_platforms() -> Result<()> {
         b"// predef 2\n",
     )?;
     let mut cxx_probe = MockSystemProbe::new();
+    cxx_probe.register_probe_with_args(
+        cp_exe.clone(),
+        dump_args,
+        Ok("#define BACK_END_IS_CP_GEN_BE 1\n".to_string()),
+    );
     let clangxx_path = PathBuf::from("/usr/bin/clang++");
     cxx_probe.register_binary("clang++", clangxx_path.clone(), "clang version 19.1.0");
     let query_args = vec![
@@ -3299,4 +3338,116 @@ fn edg_flavored_github_release_second_prefix_fallback() -> Result<()> {
     )?;
 
     Ok(())
+}
+
+/// Tests multi-flavor fallback when `edgcpp+llvm+gcc` fails companion checks on the host.
+#[test]
+fn edg_flavored_github_release_companion_failure_falls_back_to_secondary_flavor() -> Result<()> {
+    let mac = PlatformInfo::new(OsKind::MacOs, ArchKind::Aarch64);
+    let edg_c_id = CompilerId::try_new("edg-llvm")?;
+    let cpfe_bins = [BinaryName::try_new("cpfe")?];
+    let edg_src = MaintainedSourceSpec::new(
+        SiblingDirName::try_new("edgcpp-compiler")?,
+        GithubRepoSlug::try_new("SamuelMarks/edgcpp-compiler")?,
+        CompanionLayout::EdgLlvmBackend,
+    )
+    .with_asset_prefixes(vec![
+        ReleaseAssetPrefix::try_new("edgcpp+llvm+gcc")?,
+        ReleaseAssetPrefix::try_new("edgcpp+llvm")?,
+    ]);
+
+    let fs = InMemoryFileSystem::new();
+    let mut probe = MockSystemProbe::new();
+    let env = MapEnvLookup::new();
+    let mut http = MockReleaseHttpClient::new(&fs);
+    let extractor = MockArchiveExtractor::new(&fs).with_file("bin/cpfe", b"cpfe_bin");
+
+    let combo_url = DownloadUrl::try_new(
+        "https://github.com/SamuelMarks/edgcpp-compiler/releases/download/v7.0.2/edgcpp+llvm+gcc-v7.0.2-macos-aarch64.tar.gz",
+    )?;
+    let llvm_url = DownloadUrl::try_new(
+        "https://github.com/SamuelMarks/edgcpp-compiler/releases/download/v7.0.2/edgcpp+llvm-v7.0.2-macos-aarch64.tar.gz",
+    )?;
+    http.register_text(
+        edg_src.github_repo.latest_release_api_url(),
+        r#"{"tag_name":"v7.0.2","assets":[
+            {"name":"edgcpp+llvm+gcc-v7.0.2-macos-aarch64.tar.gz","browser_download_url":"https://github.com/SamuelMarks/edgcpp-compiler/releases/download/v7.0.2/edgcpp+llvm+gcc-v7.0.2-macos-aarch64.tar.gz"},
+            {"name":"edgcpp+llvm-v7.0.2-macos-aarch64.tar.gz","browser_download_url":"https://github.com/SamuelMarks/edgcpp-compiler/releases/download/v7.0.2/edgcpp+llvm-v7.0.2-macos-aarch64.tar.gz"}
+        ]}"#,
+    );
+    http.register_binary(combo_url, b"combo_tar".to_vec());
+    http.register_binary(llvm_url, b"llvm_tar".to_vec());
+
+    let combo_slot = PathBuf::from(
+        "/cache_edg_fb/toolchains/SamuelMarks-edgcpp-compiler/v7.0.2/edgcpp+llvm+gcc-aarch64-apple-darwin",
+    );
+    let llvm_slot = PathBuf::from(
+        "/cache_edg_fb/toolchains/SamuelMarks-edgcpp-compiler/v7.0.2/edgcpp+llvm-aarch64-apple-darwin",
+    );
+    let dump_args = vec![CommandArg::try_new("--dump_configuration")?];
+
+    // Subcase A: `edgcpp+llvm+gcc` fails dynamic link (`libgccjit`), `edgcpp+llvm` succeeds!
+    probe.register_probe_with_args(
+        combo_slot.join("bin/cpfe"),
+        dump_args.clone(),
+        Err("dyld: Library not loaded: libgccjit.0.dylib".to_string()),
+    );
+    probe.register_probe_with_args(
+        llvm_slot.join("bin/cpfe"),
+        dump_args.clone(),
+        Ok("#define BACK_END_IS_LLVM_GEN_BE 1\n".to_string()),
+    );
+
+    let resolved = resolve_github_latest_release(&GithubReleaseRequest {
+        compiler_id: &edg_c_id,
+        binaries: &cpfe_bins,
+        source: &edg_src,
+        cache_root: Path::new("/cache_edg_fb"),
+        network_policy: NetworkPolicy::AllowNetwork,
+        cache_refresh: CacheRefreshPolicy::ForceRefresh,
+        checksum_policy: ChecksumPolicy::SkipChecksum,
+        fs: &fs,
+        probe: &probe,
+        env: &env,
+        http: &http,
+        extractor: &extractor,
+        platform: &mac,
+    })?;
+    check(
+        resolved.executable == llvm_slot.join("bin/cpfe"),
+        "falls back from broken edgcpp+llvm+gcc to working edgcpp+llvm flavor",
+    )?;
+
+    // Subcase B: all matching candidate flavors fail companion verification -> returns Err
+    let mut all_fail_probe = MockSystemProbe::new();
+    let fail_cache_root = Path::new("/cache_edg_all_fail");
+    for prefix in ["edgcpp+llvm+gcc", "edgcpp+llvm"] {
+        let bin_p = fail_cache_root
+            .join("toolchains/SamuelMarks-edgcpp-compiler/v7.0.2")
+            .join(format!("{prefix}-aarch64-apple-darwin/bin/cpfe"));
+        all_fail_probe.register_probe_with_args(
+            bin_p,
+            dump_args.clone(),
+            Err("dynamic linker failure".to_string()),
+        );
+    }
+    check(
+        resolve_github_latest_release(&GithubReleaseRequest {
+            compiler_id: &edg_c_id,
+            binaries: &cpfe_bins,
+            source: &edg_src,
+            cache_root: fail_cache_root,
+            network_policy: NetworkPolicy::AllowNetwork,
+            cache_refresh: CacheRefreshPolicy::ForceRefresh,
+            checksum_policy: ChecksumPolicy::SkipChecksum,
+            fs: &fs,
+            probe: &all_fail_probe,
+            env: &env,
+            http: &http,
+            extractor: &extractor,
+            platform: &mac,
+        })
+        .is_err(),
+        "returns Err when every candidate flavor fails companion verification",
+    )
 }

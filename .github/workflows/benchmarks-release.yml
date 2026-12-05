@@ -95,14 +95,12 @@ jobs:
             target: x86_64-pc-windows-msvc
             msystem: UCRT64
             msys_pkg_prefix: mingw-w64-ucrt-x86_64
-            msys_bin: 'C:\msys64\ucrt64\bin'
             archive_ext: zip
           - os_slug: windows-aarch64
             runner: windows-11-arm
             target: aarch64-pc-windows-msvc
             msystem: CLANGARM64
             msys_pkg_prefix: mingw-w64-clang-aarch64
-            msys_bin: 'C:\msys64\clangarm64\bin'
             archive_ext: zip
     steps:
       - name: Checkout repository
@@ -119,19 +117,30 @@ jobs:
           tool: hyperfine
         continue-on-error: true
 
-      - name: Install target compilers on Linux (R, OCaml, GnuCOBOL)
+      - name: Install target compilers and runtime libraries on Linux (R, OCaml, GnuCOBOL)
         if: runner.os == 'Linux'
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends r-base-core ocaml-nox gnucobol
+          sudo apt-get install -y --no-install-recommends \
+            r-base-core \
+            ocaml \
+            gnucobol \
+            zlib1g \
+            libzstd1 \
+            libtinfo6
+          if apt-cache show libgccjit0 >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends libgccjit0
+          fi
 
-      - name: Install target compilers on macOS (R, OCaml, GnuCOBOL)
+      - name: Install target compilers and runtime libraries on macOS (R, OCaml, GnuCOBOL, Z3, Zstd, libgccjit)
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          brew install r ocaml gnu-cobol || true
+          set -euo pipefail
+          brew install r ocaml gnucobol z3 zstd libgccjit
 
       - name: Set up MSYS2 environment on Windows (${{ matrix.msystem }})
         if: runner.os == 'Windows'
@@ -140,18 +149,20 @@ jobs:
           msystem: ${{ matrix.msystem }}
           update: true
 
-      - name: Install target compilers in MSYS2 (${{ matrix.msystem }})
+      - name: Install target compilers in MSYS2 and expose on Windows PATH (${{ matrix.msystem }})
         if: runner.os == 'Windows'
         shell: msys2 {0}
         run: |
-          pacman -S --noconfirm --needed ${{ matrix.msys_pkg_prefix }}-toolchain ${{ matrix.msys_pkg_prefix }}-gnucobol || true
-          pacman -S --noconfirm --needed ${{ matrix.msys_pkg_prefix }}-R || pacman -S --noconfirm --needed ${{ matrix.msys_pkg_prefix }}-r || true
-
-      - name: Expose MSYS2 compiler & runtime DLL directory on Windows PATH
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          "${{ matrix.msys_bin }}" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          set -euo pipefail
+          pacman -S --noconfirm --needed \
+            ${{ matrix.msys_pkg_prefix }}-toolchain \
+            ${{ matrix.msys_pkg_prefix }}-gnucobol
+          pacman -S --noconfirm --needed ${{ matrix.msys_pkg_prefix }}-R \
+            || pacman -S --noconfirm --needed ${{ matrix.msys_pkg_prefix }}-r \
+            || true
+          MSYS_BIN_WIN="$(cygpath -w "${MSYSTEM_PREFIX}/bin")"
+          echo "Resolved MSYS2 bin directory: ${MSYS_BIN_WIN}"
+          echo "${MSYS_BIN_WIN}" >> "$(cygpath -u "${GITHUB_PATH}")"
 
       - name: Build optimized cbench release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -236,7 +247,7 @@ jobs:
   publish-release:
     name: Aggregate Multi-Platform Tables & Publish Release
     needs: [validate-tag, benchmark]
-    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.validate-tag.outputs.should_release == 'true') }}
+    if: ${{ success() && (github.event_name == 'workflow_dispatch' || needs.validate-tag.outputs.should_release == 'true') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

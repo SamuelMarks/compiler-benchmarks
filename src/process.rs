@@ -375,7 +375,8 @@ impl SystemProbe for OsSystemProbe {
         None
     }
 
-    /// Runs `executable` with `version_args` and concatenates `stdout` and `stderr`.
+    /// Runs `executable` with `version_args` and concatenates `stdout` and `stderr`,
+    /// rejecting signal-terminated or dynamic-linker-broken executables.
     ///
     /// # Arguments
     ///
@@ -388,16 +389,85 @@ impl SystemProbe for OsSystemProbe {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] if spawning `executable` fails.
+    /// Returns [`Error::Io`] if spawning `executable` fails or the child fails dynamic linking / crashes.
     fn probe_version(&self, executable: &Path, version_args: &[CommandArg]) -> Result<String> {
-        let spec = CommandSpec::new(executable.to_path_buf()).with_args(version_args.to_vec());
-        let out = OsProcessRunner.run_captured(&spec)?;
-        if out.stdout.trim().is_empty() {
-            Ok(out.stderr)
-        } else {
-            Ok(format!("{}\n{}", out.stdout, out.stderr))
-        }
+        probe_version_with_runner(&OsProcessRunner, executable, version_args)
     }
+}
+
+/// Windows `NTSTATUS` `STATUS_DLL_NOT_FOUND` (`0xC0000135` as [`ExitStatusCode`]).
+const WINDOWS_STATUS_DLL_NOT_FOUND: ExitStatusCode = ExitStatusCode::new(-1_073_741_515);
+
+/// Windows `NTSTATUS` `STATUS_ENTRYPOINT_NOT_FOUND` (`0xC0000139` as [`ExitStatusCode`]).
+const WINDOWS_STATUS_ENTRYPOINT_NOT_FOUND: ExitStatusCode = ExitStatusCode::new(-1_073_741_511);
+
+/// Executes `executable` with `version_args` via `runner` and validates child startup health.
+///
+/// Rejects signal termination and OS dynamic-linker load failures (`dyld`, `ld.so`, `ntdll`).
+///
+/// # Arguments
+///
+/// * `runner` - Process runner implementation used to execute the probe command.
+/// * `executable` - Resolved compiler executable path.
+/// * `version_args` - Version or configuration query flags.
+///
+/// # Returns
+///
+/// Returns captured `stderr` when `stdout` is blank, or `"<stdout>\n<stderr>"` otherwise.
+///
+/// # Errors
+///
+/// Returns [`Error::Io`] if spawning fails, the process terminates via signal (`exit_code.is_none()`),
+/// or the OS dynamic linker reports a missing shared library / DLL.
+pub fn probe_version_with_runner(
+    runner: &dyn ProcessRunner,
+    executable: &Path,
+    version_args: &[CommandArg],
+) -> Result<String> {
+    let spec = CommandSpec::new(executable.to_path_buf()).with_args(version_args.to_vec());
+    let out = runner.run_captured(&spec)?;
+    let combined = if out.stdout.trim().is_empty() {
+        out.stderr
+    } else {
+        format!("{}\n{}", out.stdout, out.stderr)
+    };
+    let Some(code) = out.exit_code else {
+        return Err(std::io::Error::other(format!(
+            "version probe '{}' terminated by signal: {}",
+            executable.display(),
+            combined.trim()
+        ))
+        .into());
+    };
+    if is_dynamic_loader_failure(code, &combined) {
+        return Err(std::io::Error::other(format!(
+            "dynamic linker failed loading '{}' (exit {}): {}",
+            executable.display(),
+            code.get(),
+            combined.trim()
+        ))
+        .into());
+    }
+    Ok(combined)
+}
+
+/// Checks whether `code` and `combined_output` indicate a fatal OS dynamic-linker startup error.
+///
+/// # Arguments
+///
+/// * `code` - Child process exit status code.
+/// * `combined_output` - Combined `stdout`/`stderr` text emitted by the probe.
+///
+/// # Returns
+///
+/// Returns `true` for Windows `STATUS_DLL_NOT_FOUND` / `STATUS_ENTRYPOINT_NOT_FOUND`,
+/// macOS `dyld` `"library not loaded:"`, or Linux `ld.so` `"error while loading shared libraries:"`.
+fn is_dynamic_loader_failure(code: ExitStatusCode, combined_output: &str) -> bool {
+    if code == WINDOWS_STATUS_DLL_NOT_FOUND || code == WINDOWS_STATUS_ENTRYPOINT_NOT_FOUND {
+        return true;
+    }
+    let lower = combined_output.to_ascii_lowercase();
+    lower.contains("library not loaded:") || lower.contains("error while loading shared libraries:")
 }
 
 /// Scripted FIFO mock [`ProcessRunner`] for deterministic unit testing of all lifecycle branches.

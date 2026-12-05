@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::io::FileSystem;
-use crate::platform::{PlatformInfo, select_flavored_release_archive_asset_by};
+use crate::platform::{PlatformInfo, select_all_flavored_release_archive_assets_by};
 use crate::process::SystemProbe;
 use crate::toolchain::http::{ArchiveExtractor, EnvLookup, ReleaseHttpClient};
 use crate::toolchain::sha256::{parse_sha256_manifest, verify_file_sha256};
@@ -217,13 +217,14 @@ pub fn resolve_github_latest_release(req: &GithubReleaseRequest<'_>) -> Result<R
     let release =
         fetch_latest_release_metadata(req.compiler_id, &req.source.github_repo, req.http)?;
     let platform_tokens = req.platform.release_platform_tokens();
-    let Some((selected_asset, archive_format)) = select_flavored_release_archive_asset_by(
+    let candidates = select_all_flavored_release_archive_assets_by(
         &release.assets,
         |a| &a.name,
         &platform_tokens,
         &req.source.asset_prefixes,
         req.platform.preferred_archive_formats(),
-    ) else {
+    );
+    let Some((first_candidate, remaining_candidates)) = candidates.split_first() else {
         return Err(Error::ReleaseAssetNotFound {
             compiler_id: req.compiler_id.to_string(),
             repo: req.source.github_repo.as_slug(),
@@ -233,6 +234,62 @@ pub fn resolve_github_latest_release(req: &GithubReleaseRequest<'_>) -> Result<R
         });
     };
 
+    let mut last_err = match resolve_or_install_candidate(
+        req,
+        &release,
+        *first_candidate,
+        target_triple,
+        &repo_cache_dir,
+        &latest_ptr_path,
+    ) {
+        Ok(resolved) => return Ok(resolved),
+        Err(err) => err,
+    };
+
+    for candidate in remaining_candidates {
+        match resolve_or_install_candidate(
+            req,
+            &release,
+            *candidate,
+            target_triple,
+            &repo_cache_dir,
+            &latest_ptr_path,
+        ) {
+            Ok(resolved) => return Ok(resolved),
+            Err(err) => last_err = err,
+        }
+    }
+
+    Err(last_err)
+}
+
+/// Resolves one candidate release archive from cache or by downloading and validating it.
+///
+/// # Arguments
+///
+/// * `req` - Active resolution request and injected I/O boundaries.
+/// * `release` - Parsed GitHub Release metadata.
+/// * `selected` - Candidate `(asset_dto, archive_format)` pair.
+/// * `target_triple` - Host Rust target triple.
+/// * `repo_cache_dir` - Per-repository cache directory.
+/// * `latest_ptr_path` - Path to `latest-[<id>-]<triple>.json` pointer receipt.
+///
+/// # Returns
+///
+/// Returns the validated [`ResolvedToolchain`] for `selected`.
+///
+/// # Errors
+///
+/// Returns cache, download, checksum, or archive/companion validation errors if `selected` cannot satisfy `req`.
+fn resolve_or_install_candidate(
+    req: &GithubReleaseRequest<'_>,
+    release: &GithubReleaseDto,
+    selected: (&GithubAssetDto, ArchiveFormat),
+    target_triple: &str,
+    repo_cache_dir: &Path,
+    latest_ptr_path: &Path,
+) -> Result<ResolvedToolchain> {
+    let (selected_asset, archive_format) = selected;
     let (slot_dir_name, receipt_filename) =
         compute_cache_slot_names(req, &selected_asset.name, target_triple);
     let tag_slot_dir = repo_cache_dir
@@ -242,20 +299,20 @@ pub fn resolve_github_latest_release(req: &GithubReleaseRequest<'_>) -> Result<R
     if let Some((existing_tag_hit, receipt_json)) =
         try_load_valid_receipt(&tag_receipt_path, req, target_triple)?
     {
-        req.fs.create_dir_all(&repo_cache_dir)?;
+        req.fs.create_dir_all(repo_cache_dir)?;
         req.fs
-            .write_bytes(&latest_ptr_path, receipt_json.as_bytes())?;
+            .write_bytes(latest_ptr_path, receipt_json.as_bytes())?;
         return Ok(existing_tag_hit);
     }
 
     download_verify_and_install(
         req,
-        &release,
+        release,
         (selected_asset, archive_format),
         target_triple,
-        &repo_cache_dir,
+        repo_cache_dir,
         (&tag_slot_dir, &receipt_filename),
-        &latest_ptr_path,
+        latest_ptr_path,
     )
 }
 
