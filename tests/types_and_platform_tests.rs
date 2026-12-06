@@ -714,6 +714,13 @@ fn platform_triples_cache_dirs_and_release_asset_matching() -> Result<()> {
         linux_x64.dynamic_library_env_var().as_str() == "LD_LIBRARY_PATH",
         "linux env",
     )?;
+    check(
+        win_x64.format_native_path(Path::new("C:/msys64/ucrt64/bin")) == r"C:\msys64\ucrt64\bin"
+            && linux_x64.format_native_path(Path::new("/usr/local/lib")) == "/usr/local/lib"
+            && mac_arm.format_native_path(Path::new("/opt/homebrew/lib")) == "/opt/homebrew/lib"
+            && other_os.format_native_path(Path::new("/usr/pkg/lib")) == "/usr/pkg/lib",
+        "format_native_path",
+    )?;
 
     Ok(())
 }

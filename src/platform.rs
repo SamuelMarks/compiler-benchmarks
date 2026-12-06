@@ -468,6 +468,28 @@ impl PlatformInfo {
         }
     }
 
+    /// Formats `path` using the target platform's native directory separator (`'\\'` on Windows, `'/'` on Unix).
+    ///
+    /// Normalizes forward slashes to backslashes when `self.os == OsKind::Windows` so companion environment
+    /// variables (`COB_CONFIG_DIR`, `COB_COPY_DIR`, `COB_LIBRARY_PATH`, `PATH`) never emit mixed `'/'`/`'\\'`
+    /// separators and produce identical deterministic values regardless of the host OS running the resolver.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Filesystem path to format.
+    ///
+    /// # Returns
+    ///
+    /// Returns the platform-normalized path string.
+    #[must_use]
+    pub fn format_native_path(&self, path: &Path) -> String {
+        let raw = path.to_string_lossy();
+        match self.os {
+            OsKind::Windows => raw.replace('/', "\\"),
+            OsKind::Linux | OsKind::MacOs | OsKind::Other(_) => raw.into_owned(),
+        }
+    }
+
     /// Computes the default local release toolchain cache directory purely from injected environment values.
     ///
     /// # Arguments

@@ -785,14 +785,14 @@ fn resolve_system_companion_env(
         return extra_env;
     }
 
-    insert_env_if_unset(&mut extra_env, env, "COB_CONFIG_DIR", &config_dir);
+    insert_env_if_unset(&mut extra_env, env, "COB_CONFIG_DIR", &config_dir, platform);
     let copy_dir = prefix.join("share").join("gnucobol").join("copy");
     if fs.is_dir(&copy_dir) {
-        insert_env_if_unset(&mut extra_env, env, "COB_COPY_DIR", &copy_dir);
+        insert_env_if_unset(&mut extra_env, env, "COB_COPY_DIR", &copy_dir, platform);
     }
     let lib_dir = prefix.join("lib").join("gnucobol");
     if fs.is_dir(&lib_dir) {
-        insert_env_if_unset(&mut extra_env, env, "COB_LIBRARY_PATH", &lib_dir);
+        insert_env_if_unset(&mut extra_env, env, "COB_LIBRARY_PATH", &lib_dir, platform);
     }
     extra_env.insert(
         EnvVarName::from_static("PATH"),
@@ -801,7 +801,7 @@ fn resolve_system_companion_env(
     extra_env
 }
 
-/// Inserts `key = dir` into `extra_env` when `key` is absent or blank in `env`.
+/// Inserts `key = dir` (formatted with `platform` separators) into `extra_env` when `key` is absent or blank in `env`.
 ///
 /// # Arguments
 ///
@@ -809,17 +809,19 @@ fn resolve_system_companion_env(
 /// * `env` - Host/mock environment lookup.
 /// * `key` - Static environment variable name (`"COB_CONFIG_DIR"`, etc.).
 /// * `dir` - Directory path value to inject when `key` is unset.
+/// * `platform` - Target platform descriptor governing path separators.
 fn insert_env_if_unset(
     extra_env: &mut BTreeMap<EnvVarName, EnvVarValue>,
     env: &dyn EnvLookup,
     key: &'static str,
     dir: &Path,
+    platform: &PlatformInfo,
 ) {
     let already_set = env.get_env(key).is_some_and(|v| !v.trim().is_empty());
     if !already_set {
         extra_env.insert(
             EnvVarName::from_static(key),
-            EnvVarValue::from_sanitized(dir.to_string_lossy()),
+            EnvVarValue::from_sanitized(platform.format_native_path(dir)),
         );
     }
 }

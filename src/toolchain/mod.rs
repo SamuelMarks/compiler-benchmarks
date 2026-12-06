@@ -1093,7 +1093,7 @@ pub(crate) fn prepend_env_search_path(
     env: &dyn EnvLookup,
     platform: &PlatformInfo,
 ) -> EnvVarValue {
-    let dir_str = dir.to_string_lossy();
+    let dir_str = platform.format_native_path(dir);
     match env
         .get_env(var_name)
         .map(|v| v.trim().to_string())
@@ -1149,7 +1149,7 @@ fn resolve_coblang_runtime(
         ));
     };
 
-    let rt_dir_str = rt_dir.to_string_lossy().into_owned();
+    let rt_dir_str = ctx.platform.format_native_path(&rt_dir);
     let extra_args = vec![
         CommandArg::from_static("-L"),
         CommandArg::from_sanitized(&rt_dir_str),

@@ -799,7 +799,7 @@ fn windows_msys2_gnucobol_minimal_and_absent_companion_env() -> Result<()> {
     let catalog = CompilerCatalog::with_builtins();
     let disc = DiscoveryConfig::default();
 
-    for edge_exe in ["", "cobc.exe", "/msys64/ucrt64/bin/cobc.exe"] {
+    for edge_exe in ["", "cobc.exe", "C:/msys64/ucrt64/bin/cobc.exe"] {
         let fs = InMemoryFileSystem::new();
         let http = MockReleaseHttpClient::new(&fs);
         let ext = MockArchiveExtractor::new(&fs);
@@ -827,7 +827,7 @@ fn windows_msys2_gnucobol_minimal_and_absent_companion_env() -> Result<()> {
 
     let fs_min = InMemoryFileSystem::new();
     fs_min.write_bytes(
-        Path::new("/msys64/ucrt64/share/gnucobol/config/default.conf"),
+        Path::new("C:/msys64/ucrt64/share/gnucobol/config/default.conf"),
         b"include \"cobol2014.conf\"\n",
     )?;
     let http_min = MockReleaseHttpClient::new(&fs_min);
@@ -836,7 +836,7 @@ fn windows_msys2_gnucobol_minimal_and_absent_companion_env() -> Result<()> {
     let mut probe_min = MockSystemProbe::new();
     probe_min.register_binary(
         "cobc.exe",
-        PathBuf::from("/msys64/ucrt64/bin/cobc.exe"),
+        PathBuf::from("C:/msys64/ucrt64/bin/cobc.exe"),
         "cobc (GnuCOBOL) 3.2.0",
     );
     let ctx_min = ResolverContext::new(
@@ -860,12 +860,12 @@ fn windows_msys2_gnucobol_minimal_and_absent_companion_env() -> Result<()> {
     check(
         min_env
             .get(&EnvVarName::try_new("COB_CONFIG_DIR")?)
-            .is_some_and(|v| v.as_str() == "/msys64/ucrt64/share/gnucobol/config")
+            .is_some_and(|v| v.as_str() == r"C:\msys64\ucrt64\share\gnucobol\config")
             && !min_env.contains_key(&EnvVarName::try_new("COB_COPY_DIR")?)
             && !min_env.contains_key(&EnvVarName::try_new("COB_LIBRARY_PATH")?)
             && min_env
                 .get(&EnvVarName::try_new("PATH")?)
-                .is_some_and(|v| v.as_str() == "/msys64/ucrt64/bin"),
+                .is_some_and(|v| v.as_str() == r"C:\msys64\ucrt64\bin"),
         "minimal MSYS2 gnucobol injects COB_CONFIG_DIR and PATH",
     )
 }
@@ -885,11 +885,11 @@ fn windows_msys2_gnucobol_full_companion_env_and_overrides() -> Result<()> {
     let disc = DiscoveryConfig::default();
     let fs_full = InMemoryFileSystem::new();
     fs_full.write_bytes(
-        Path::new("/msys64/clangarm64/share/gnucobol/config/default.conf"),
+        Path::new("C:/msys64/clangarm64/share/gnucobol/config/default.conf"),
         b"name: \"GnuCOBOL\"\n",
     )?;
-    fs_full.create_dir_all(Path::new("/msys64/clangarm64/share/gnucobol/copy"))?;
-    fs_full.create_dir_all(Path::new("/msys64/clangarm64/lib/gnucobol"))?;
+    fs_full.create_dir_all(Path::new("C:/msys64/clangarm64/share/gnucobol/copy"))?;
+    fs_full.create_dir_all(Path::new("C:/msys64/clangarm64/lib/gnucobol"))?;
     let http_full = MockReleaseHttpClient::new(&fs_full);
     let ext_full = MockArchiveExtractor::new(&fs_full);
     let env_full = MapEnvLookup::new()
@@ -899,7 +899,7 @@ fn windows_msys2_gnucobol_full_companion_env_and_overrides() -> Result<()> {
     let mut probe_full = MockSystemProbe::new();
     probe_full.register_binary(
         "cobc.exe",
-        PathBuf::from("/msys64/clangarm64/bin/cobc.exe"),
+        PathBuf::from("C:/msys64/clangarm64/bin/cobc.exe"),
         "cobc (GnuCOBOL) 3.2.0",
     );
     let win_arm = PlatformInfo::new(OsKind::Windows, ArchKind::Aarch64);
@@ -932,13 +932,13 @@ fn windows_msys2_gnucobol_full_companion_env_and_overrides() -> Result<()> {
         !full_env.contains_key(&EnvVarName::try_new("COB_CONFIG_DIR")?)
             && full_env
                 .get(&EnvVarName::try_new("COB_COPY_DIR")?)
-                .is_some_and(|v| v.as_str() == "/msys64/clangarm64/share/gnucobol/copy")
+                .is_some_and(|v| v.as_str() == r"C:\msys64\clangarm64\share\gnucobol\copy")
             && full_env
                 .get(&EnvVarName::try_new("COB_LIBRARY_PATH")?)
-                .is_some_and(|v| v.as_str() == "/msys64/clangarm64/lib/gnucobol")
+                .is_some_and(|v| v.as_str() == r"C:\msys64\clangarm64\lib\gnucobol")
             && full_env
                 .get(&EnvVarName::try_new("PATH")?)
-                .is_some_and(|v| v.as_str() == "/msys64/clangarm64/bin;C:\\Windows\\System32"),
+                .is_some_and(|v| v.as_str() == r"C:\msys64\clangarm64\bin;C:\Windows\System32"),
         "full MSYS2 gnucobol honors explicit COB_CONFIG_DIR and prepends PATH",
     )
 }
